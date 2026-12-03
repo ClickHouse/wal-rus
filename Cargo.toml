@@ -1,6 +1,6 @@
 [package]
 name = "wal-rus"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 rust-version = "1.90"
 description = "Rust port of wal-g for PostgreSQL, optimized for no-overcommit hosts"
@@ -21,7 +21,7 @@ path = "src/lib.rs"
 [dependencies]
 pg-walparser = { version = "0.1.0", path = "walparser" }
 tokio = { version = "1", features = ["rt", "macros", "fs", "io-util", "io-std", "sync", "time"] }
-tokio-util = { version = "0.7", features = ["io", "io-util"] }
+tokio-util = { version = "0.7", features = ["io", "io-util"], optional = true }
 futures = "0.3"
 async-trait = "0.1"
 bytes = "1"
@@ -63,7 +63,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 webpki-roots = { version = "1", optional = true }
 
 # base backups
-tar-framing = { version = "0.0.16", optional = true }
+tar-framing = { version = "0.0.19", optional = true }
 roaring = { version = "0.12", optional = true }
 crc32c = { version = "0.6", optional = true }
 
@@ -116,8 +116,8 @@ default = ["cli", "s3", "gcs", "zstd", "lz4", "brotli", "lzma", "gzip", "libsodi
 cli = ["dep:clap", "dep:tracing-subscriber", "dep:libc", "tokio/rt-multi-thread", "tokio/net", "tokio/signal"]
 
 # Storage backends. fs is always available
-s3 = ["dep:reqwest", "dep:quick-xml", "dep:url", "dep:hex", "dep:percent-encoding"]
-gcs = ["dep:reqwest", "dep:percent-encoding", "dep:base64", "dep:rustls-pki-types"]
+s3 = ["dep:reqwest", "dep:tokio-util", "dep:quick-xml", "dep:url", "dep:hex", "dep:percent-encoding"]
+gcs = ["dep:reqwest", "dep:tokio-util", "dep:percent-encoding", "dep:base64", "dep:rustls-pki-types"]
 
 # Compression codecs. Method names always parse; using a compiled-out codec
 # is a runtime error
@@ -144,7 +144,7 @@ replication = [
 ]
 # backup-push / backup-fetch, delta backups, WAL summaries. Metadata-only
 # commands (backup-list/show/mark, delete, copy) don't need it
-backup = ["replication", "dep:tar-framing", "dep:roaring", "dep:crc32c"]
+backup = ["replication", "dep:tokio-util", "dep:tar-framing", "dep:roaring", "dep:crc32c"]
 
 # Enabled only on the VM test runner: hits a real PG cluster at PGPORT
 vm-test = []

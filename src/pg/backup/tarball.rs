@@ -220,10 +220,10 @@ impl<R: AsyncRead + Unpin + Send> Reader<R> {
         };
         let h = frame.header;
         let kind = Kind::from(h.kind);
-        let path = String::from_utf8_lossy(&frame.effective_path().map_err(io_err)?).into_owned();
+        let path = String::from_utf8_lossy(frame.effective_path().map_err(io_err)?).into_owned();
         let link = match kind {
             Kind::SymbolicLink | Kind::HardLink => {
-                String::from_utf8_lossy(&frame.effective_link_path().map_err(io_err)?).into_owned()
+                String::from_utf8_lossy(frame.effective_link_path().map_err(io_err)?).into_owned()
             }
             _ => String::new(),
         };
