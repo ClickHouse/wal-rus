@@ -10,8 +10,8 @@
 //!
 //! Records straddling segment boundaries are stitched via `<group>_delta_part`
 //! scratch files in `<pg_wal>/walg_data`. Part files never leave local disk, so
-//! their layout is free to differ from wal-g — here it also carries the per-head
-//! page magic so the boundary-record re-parse picks the right FPI bit layout.
+//! their layout is free to differ from wal-g, it also carries per-head page
+//! magic in case a future PG changes record layout
 //!
 //! walrus records in a separate pass over the on-disk segment after upload
 //! (wal-g tees the upload stream); the local file is page-cached so the reread
@@ -31,8 +31,8 @@ use crate::config::Settings;
 use crate::pg::WAL_FOLDER;
 use crate::pg::wal::segment::{SegmentName, wal_segment_size};
 use crate::pg::walparser::{
-    BlockLocation, WAL_PAGE_SIZE, WalParser, XLP_PAGE_MAGIC_PG14, extract_block_locations,
-    parse_record_from_bytes, write_location_tuples, write_locations_to,
+    BlockLocation, WAL_PAGE_SIZE, WalParser, extract_block_locations, parse_record_from_bytes,
+    write_location_tuples, write_locations_to,
 };
 use crate::storage::DynStorage;
 
@@ -99,8 +99,7 @@ struct SegmentRecording {
     /// Head of the record continuing into the next segment; becomes
     /// `heads[pos]` (and the next group's `prev_head` when pos is last)
     trailing_head: Vec<u8>,
-    /// Page magic observed, for FPI layout when re-parsing the stitched record
-    page_magic: u16,
+    page_magic: Option<u16>,
     /// Block locations of records wholly inside this segment
     locations: Vec<BlockLocation>,
 }
@@ -184,12 +183,12 @@ impl PartFile {
         let n = WAL_FILES_IN_DELTA as usize;
         let mut out = Vec::new();
         for id in 0..n {
-            let (head, magic) = if id == 0 {
-                (self.prev_head.as_deref(), self.prev_magic)
+            let head = if id == 0 {
+                self.prev_head.as_deref()
             } else {
-                (self.heads[id - 1].as_deref(), self.head_magics[id - 1])
-            };
-            let head = head.unwrap_or_default();
+                self.heads[id - 1].as_deref()
+            }
+            .unwrap_or_default();
             let tail = self.tails[id].as_deref().unwrap_or_default();
             if head.is_empty() && tail.is_empty() {
                 continue;
@@ -197,7 +196,7 @@ impl PartFile {
             let mut data = Vec::with_capacity(head.len() + tail.len());
             data.extend_from_slice(head);
             data.extend_from_slice(tail);
-            let rec = parse_record_from_bytes(&data, magic.unwrap_or(XLP_PAGE_MAGIC_PG14))
+            let rec = parse_record_from_bytes(&data)
                 .with_context(|| format!("parse stitched boundary record at position {id}"))?;
             out.extend(extract_block_locations(std::slice::from_ref(&rec)));
         }
@@ -245,16 +244,15 @@ impl PartFile {
                 "unsupported part version",
             ));
         }
-        let n = WAL_FILES_IN_DELTA as usize;
         let mut pf = PartFile::new();
-        for slot in pf.tails.iter_mut() {
+        for slot in &mut pf.tails {
             *slot = read_opt_bytes(&mut r)?;
         }
-        pf.prev_head = read_opt_bytes(&mut r)?;
-        pf.prev_magic = read_opt_u16(&mut r)?;
-        for i in 0..n {
-            pf.heads[i] = read_opt_bytes(&mut r)?;
-            pf.head_magics[i] = read_opt_u16(&mut r)?;
+        let heads = std::iter::once((&mut pf.prev_head, &mut pf.prev_magic))
+            .chain(pf.heads.iter_mut().zip(&mut pf.head_magics));
+        for (head, magic) in heads {
+            *head = read_opt_bytes(&mut r)?;
+            *magic = read_opt_u16(&mut r)?;
         }
         Ok(pf)
     }
@@ -465,7 +463,7 @@ pub async fn record_segment(
     let mut part = load_part(&folder, &group_name).await?;
     part.tails[pos] = Some(rec.leading_tail);
     part.heads[pos] = Some(rec.trailing_head.clone());
-    part.head_magics[pos] = Some(rec.page_magic);
+    part.head_magics[pos] = rec.page_magic;
 
     append_local_delta(&folder, &group_name, &rec.locations).await?;
 
@@ -474,7 +472,7 @@ pub async fn record_segment(
         let next_name = delta_group_name(seg.timeline, group_no + WAL_FILES_IN_DELTA, seg_size);
         let mut next_part = load_part(&folder, &next_name).await?;
         next_part.prev_head = Some(rec.trailing_head);
-        next_part.prev_magic = Some(rec.page_magic);
+        next_part.prev_magic = rec.page_magic;
         save_part(&folder, &next_name, &next_part).await?;
     }
 
@@ -498,6 +496,8 @@ pub async fn record_segment(
 mod tests {
     use super::*;
     use crate::pg::wal::segment::DEFAULT_WAL_SEG_SIZE;
+    #[cfg(feature = "backup")]
+    use crate::pg::walparser::XLP_PAGE_MAGIC_PG15;
 
     #[test]
     fn global_segno_round_trips_through_name() {
@@ -558,19 +558,20 @@ mod tests {
         p.tails[0] = Some(vec![1, 2, 3]);
         p.tails[1] = Some(vec![]);
         p.prev_head = Some(vec![9, 9]);
-        p.prev_magic = Some(0xD10D);
+        p.prev_magic = Some(0xD110);
         p.heads[0] = Some(vec![4, 5]);
-        p.head_magics[0] = Some(0xD113);
+        p.head_magics[0] = Some(0xD118);
         let mut buf = Vec::new();
         p.save(&mut buf).unwrap();
+        assert_eq!(buf.len(), p.serialized_len());
         let q = PartFile::load(buf.as_slice()).unwrap();
         assert_eq!(q.tails[0], Some(vec![1, 2, 3]));
         assert_eq!(q.tails[1], Some(vec![]));
         assert_eq!(q.tails[2], None);
         assert_eq!(q.prev_head, Some(vec![9, 9]));
-        assert_eq!(q.prev_magic, Some(0xD10D));
+        assert_eq!(q.prev_magic, Some(0xD110));
         assert_eq!(q.heads[0], Some(vec![4, 5]));
-        assert_eq!(q.head_magics[0], Some(0xD113));
+        assert_eq!(q.head_magics[0], Some(0xD118));
     }
 
     #[test]
@@ -627,7 +628,7 @@ mod tests {
         rec.extend_from_slice(&body);
 
         let mut page = Vec::with_capacity(WAL_PAGE_SIZE as usize);
-        page.extend_from_slice(&XLP_PAGE_MAGIC_PG14.to_le_bytes());
+        page.extend_from_slice(&XLP_PAGE_MAGIC_PG15.to_le_bytes());
         page.extend_from_slice(&XLP_LONG_HEADER.to_le_bytes());
         page.extend_from_slice(&1u32.to_le_bytes()); // timeline
         page.extend_from_slice(&0u64.to_le_bytes()); // page_address
@@ -1088,7 +1089,7 @@ mod tests {
     fn long_header_page(body: &[u8]) -> Vec<u8> {
         use crate::pg::walparser::XLP_LONG_HEADER;
         let mut page = Vec::with_capacity(WAL_PAGE_SIZE as usize);
-        page.extend_from_slice(&XLP_PAGE_MAGIC_PG14.to_le_bytes());
+        page.extend_from_slice(&XLP_PAGE_MAGIC_PG15.to_le_bytes());
         page.extend_from_slice(&XLP_LONG_HEADER.to_le_bytes());
         page.extend_from_slice(&1u32.to_le_bytes()); // timeline
         page.extend_from_slice(&0u64.to_le_bytes()); // page_address
@@ -1108,7 +1109,7 @@ mod tests {
     fn cont_header_page(rem: u32, body: &[u8]) -> Vec<u8> {
         use crate::pg::walparser::XLP_FIRST_IS_CONT_RECORD;
         let mut page = Vec::with_capacity(WAL_PAGE_SIZE as usize);
-        page.extend_from_slice(&XLP_PAGE_MAGIC_PG14.to_le_bytes());
+        page.extend_from_slice(&XLP_PAGE_MAGIC_PG15.to_le_bytes());
         page.extend_from_slice(&XLP_FIRST_IS_CONT_RECORD.to_le_bytes());
         page.extend_from_slice(&1u32.to_le_bytes()); // timeline
         page.extend_from_slice(&(WAL_PAGE_SIZE as u64).to_le_bytes()); // page_address

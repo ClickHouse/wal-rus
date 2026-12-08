@@ -46,36 +46,14 @@ pub const BKP_BLOCK_HAS_DATA: u8 = 0x20;
 pub const BKP_BLOCK_WILL_INIT: u8 = 0x40;
 pub const BKP_BLOCK_SAME_REL: u8 = 0x80;
 
-// XLogRecordBlockImageHeader.Info bits.
-//
-// Bit layout shifted in PG 15 (commit a14354c, "Add WAL compression
-// methods"). Caller passes `pg15_or_later` derived from page magic so
-// `is_compressed` reads the right bits.
-//
-// PG ≤ 14:
-//   0x01 HAS_HOLE
-//   0x02 IS_COMPRESSED (pglz only)
-//   0x04 APPLY (advisory, PG 13/14)
-//
-// PG ≥ 15:
-//   0x01 HAS_HOLE
-//   0x02 APPLY              <-- bit moved
-//   0x04 COMPRESS_PGLZ
-//   0x08 COMPRESS_LZ4
-//   0x10 COMPRESS_ZSTD
 pub const BKP_IMAGE_HAS_HOLE: u8 = 0x01;
-pub const BKP_IMAGE_IS_COMPRESSED_PG14: u8 = 0x02;
-pub const _BKP_IMAGE_APPLY_PG15: u8 = 0x02;
+pub const _BKP_IMAGE_APPLY: u8 = 0x02;
 pub const BKP_IMAGE_COMPRESS_PGLZ: u8 = 0x04;
 pub const BKP_IMAGE_COMPRESS_LZ4: u8 = 0x08;
 pub const BKP_IMAGE_COMPRESS_ZSTD: u8 = 0x10;
-pub const BKP_IMAGE_COMPRESS_MASK_PG15: u8 =
+pub const BKP_IMAGE_COMPRESS_MASK: u8 =
     BKP_IMAGE_COMPRESS_PGLZ | BKP_IMAGE_COMPRESS_LZ4 | BKP_IMAGE_COMPRESS_ZSTD;
 
-/// Page magic per PG major, monotonic. Only the values walparser uses
-/// are listed; `magic >= XLP_PAGE_MAGIC_PG15` reads "stream uses the
-/// PG-15-style FPI bit layout"
-pub const XLP_PAGE_MAGIC_PG14: u16 = 0xD10D;
 pub const XLP_PAGE_MAGIC_PG15: u16 = 0xD110;
 
 // XLogPageHeader.Info flag bits
@@ -84,8 +62,7 @@ pub const XLP_LONG_HEADER: u16 = 0x0002;
 pub const _XLP_BKP_REMOVABLE: u16 = 0x0004;
 pub const XLP_ALL_FLAGS: u16 = 0x0007;
 
-/// Resource Manager IDs. PG 13 baseline. PG 17 adds RM_LOGICAL_MESSAGE_ID
-/// already covered, PG 14 introduced no new RMs. List ordered to match
+/// Resource manager IDs ordered to match
 /// pg src/include/access/rmgrlist.h
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -327,42 +304,20 @@ impl XLogRecordBlockImageHeader {
     pub fn has_hole(&self) -> bool {
         self.info & BKP_IMAGE_HAS_HOLE != 0
     }
-    /// FPI compression predicate. PG 15 reshuffled bimg_info bits; pass
-    /// the page magic from `XLogPageHeader.magic` so the right mask is
-    /// applied. Future bit shifts add another comparison here
-    pub fn is_compressed(&self, page_magic: u16) -> bool {
-        if page_magic >= XLP_PAGE_MAGIC_PG15 {
-            self.info & BKP_IMAGE_COMPRESS_MASK_PG15 != 0
-        } else {
-            self.info & BKP_IMAGE_IS_COMPRESSED_PG14 != 0
-        }
+    pub fn is_compressed(&self) -> bool {
+        self.info & BKP_IMAGE_COMPRESS_MASK != 0
     }
-    /// Resolve PG-15+ compression method, or `None` for uncompressed.
-    /// PG-14 fixtures collapse to `Some(Pglz)` when IS_COMPRESSED_PG14
-    /// set
-    pub fn compression_method(&self, page_magic: u16) -> Option<FpiCompressionMethod> {
-        if page_magic >= XLP_PAGE_MAGIC_PG15 {
-            if self.info & BKP_IMAGE_COMPRESS_PGLZ != 0 {
-                Some(FpiCompressionMethod::Pglz)
-            } else if self.info & BKP_IMAGE_COMPRESS_LZ4 != 0 {
-                Some(FpiCompressionMethod::Lz4)
-            } else if self.info & BKP_IMAGE_COMPRESS_ZSTD != 0 {
-                Some(FpiCompressionMethod::Zstd)
-            } else {
-                None
-            }
-        } else {
-            compression_method_pg14(self.info)
-        }
-    }
-}
 
-#[cold]
-fn compression_method_pg14(info: u8) -> Option<FpiCompressionMethod> {
-    if info & BKP_IMAGE_IS_COMPRESSED_PG14 != 0 {
-        Some(FpiCompressionMethod::Pglz)
-    } else {
-        None
+    pub fn compression_method(&self) -> Option<FpiCompressionMethod> {
+        if self.info & BKP_IMAGE_COMPRESS_PGLZ != 0 {
+            Some(FpiCompressionMethod::Pglz)
+        } else if self.info & BKP_IMAGE_COMPRESS_LZ4 != 0 {
+            Some(FpiCompressionMethod::Lz4)
+        } else if self.info & BKP_IMAGE_COMPRESS_ZSTD != 0 {
+            Some(FpiCompressionMethod::Zstd)
+        } else {
+            None
+        }
     }
 }
 
@@ -461,77 +416,30 @@ mod tests {
     }
 
     #[test]
-    fn compression_method_pg15() {
+    fn full_page_image_compression_method() {
         let mut h = XLogRecordBlockImageHeader {
             info: 0,
             ..Default::default()
         };
         // no bits set -> None
-        assert_eq!(h.compression_method(XLP_PAGE_MAGIC_PG15), None);
+        assert_eq!(h.compression_method(), None);
 
         h.info = BKP_IMAGE_COMPRESS_PGLZ;
-        assert_eq!(
-            h.compression_method(XLP_PAGE_MAGIC_PG15),
-            Some(FpiCompressionMethod::Pglz),
-        );
+        assert_eq!(h.compression_method(), Some(FpiCompressionMethod::Pglz),);
 
         h.info = BKP_IMAGE_COMPRESS_LZ4;
-        assert_eq!(
-            h.compression_method(XLP_PAGE_MAGIC_PG15),
-            Some(FpiCompressionMethod::Lz4),
-        );
+        assert_eq!(h.compression_method(), Some(FpiCompressionMethod::Lz4),);
 
         h.info = BKP_IMAGE_COMPRESS_ZSTD;
-        assert_eq!(
-            h.compression_method(XLP_PAGE_MAGIC_PG15),
-            Some(FpiCompressionMethod::Zstd),
-        );
+        assert_eq!(h.compression_method(), Some(FpiCompressionMethod::Zstd),);
 
         // APPLY-only (0x02) alongside HAS_HOLE is uncompressed
-        h.info = _BKP_IMAGE_APPLY_PG15 | BKP_IMAGE_HAS_HOLE;
-        assert_eq!(h.compression_method(XLP_PAGE_MAGIC_PG15), None);
+        h.info = _BKP_IMAGE_APPLY | BKP_IMAGE_HAS_HOLE;
+        assert_eq!(h.compression_method(), None);
 
         // codec bit + APPLY + HAS_HOLE still resolves codec
-        h.info = _BKP_IMAGE_APPLY_PG15 | BKP_IMAGE_HAS_HOLE | BKP_IMAGE_COMPRESS_ZSTD;
-        assert_eq!(
-            h.compression_method(XLP_PAGE_MAGIC_PG15),
-            Some(FpiCompressionMethod::Zstd),
-        );
-    }
-
-    #[test]
-    fn compression_method_pg14() {
-        // PG-14 layout: bit 0x02 means IS_COMPRESSED (pglz)
-        let mut h = XLogRecordBlockImageHeader {
-            info: BKP_IMAGE_IS_COMPRESSED_PG14,
-            ..Default::default()
-        };
-        assert_eq!(
-            h.compression_method(XLP_PAGE_MAGIC_PG14),
-            Some(FpiCompressionMethod::Pglz),
-        );
-
-        // PG-14 magic ignores PG-15 codec bits
-        h.info = BKP_IMAGE_COMPRESS_LZ4;
-        assert_eq!(h.compression_method(XLP_PAGE_MAGIC_PG14), None);
-
-        h.info = 0;
-        assert_eq!(h.compression_method(XLP_PAGE_MAGIC_PG14), None);
-    }
-
-    #[test]
-    fn compression_method_magic_split() {
-        // Same info byte resolves differently across the magic split.
-        // Bit 0x02: PG-14 -> Pglz, PG-15 -> APPLY (no codec, None)
-        let h = XLogRecordBlockImageHeader {
-            info: BKP_IMAGE_IS_COMPRESSED_PG14,
-            ..Default::default()
-        };
-        assert_eq!(
-            h.compression_method(XLP_PAGE_MAGIC_PG14),
-            Some(FpiCompressionMethod::Pglz),
-        );
-        assert_eq!(h.compression_method(XLP_PAGE_MAGIC_PG15), None);
+        h.info = _BKP_IMAGE_APPLY | BKP_IMAGE_HAS_HOLE | BKP_IMAGE_COMPRESS_ZSTD;
+        assert_eq!(h.compression_method(), Some(FpiCompressionMethod::Zstd),);
     }
 
     #[test]

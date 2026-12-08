@@ -91,16 +91,16 @@ mixed-method writes across a compression-setting migration.
 ## Replication client
 
 Speaks the PG replication wire protocol directly, no `pg_basebackup`
-subprocess, no disk spool. PG14- and PG15+ BASE_BACKUP wire forms both
-handled. Auth: trust, cleartext, SCRAM-SHA-256; MD5 rejected. `PGHOST`
+subprocess, no disk spool. Requires PostgreSQL 15 or newer. `BASE_BACKUP`
+streams tagged messages in one CopyOut session. Auth: trust, cleartext,
+SCRAM-SHA-256; MD5 rejected. `PGHOST`
 starting with `/` dials a Unix socket per libpq convention, skipping TLS.
 
 A tokio task owns the connection and emits `BackupEvent`s over mpsc;
 each archive carries an mpsc of `Bytes` chunks wrapped as `ChannelReader`.
 Backpressure flows naturally: upload stall → channel fills → pump's send
-blocks → TCP window closes. `ChannelReader` loops on empty chunks, since
-a real PG 13 stream carries empty CopyData frames mid-stream and an empty
-poll-fill would otherwise read as EOF.
+blocks → TCP window closes. `ChannelReader` skips empty chunks so they
+do not appear as EOF.
 
 ### TLS
 

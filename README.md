@@ -1,6 +1,8 @@
 Rust port of [wal-g](https://github.com/wal-g/wal-g) for PostgreSQL, tuned for
 no-overcommit hosts (streaming I/O, no full-segment buffering).
 
+Requires PostgreSQL 15 or newer.
+
 ## Storage backends
 
 - `file://`
@@ -41,7 +43,7 @@ without its codec feature. Using a codec that wasn't built in, or configuring a
 backend or key that wasn't built in, is an error, never a silent fallback.
 
 ```toml
-walrus = { package = "wal-rus", version = "0.4", default-features = false, features = ["s3", "lz4"] }
+walrus = { package = "wal-rus", version = "0.5", default-features = false, features = ["s3", "lz4"] }
 ```
 
 To parse WAL records only, use

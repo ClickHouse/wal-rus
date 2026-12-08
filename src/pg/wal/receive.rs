@@ -4,9 +4,7 @@
 //!
 //! Wire pieces:
 //!
-//! - A side (non-replication) connection reads `wal_segment_size` and, when
-//!   `WALG_SLOTNAME` is set, that slot's restart_lsn (physical replication mode
-//!   forbids these queries), matching wal-g `getCurrentWalInfo`
+//! - `SHOW wal_segment_size` and `READ_REPLICATION_SLOT` read stream metadata
 //! - `IDENTIFY_SYSTEM` returns current timeline + LSN
 //! - With a slot configured it's created if missing and replication resumes from
 //!   its restart_lsn so the server's retained WAL isn't skipped across restarts.
@@ -36,6 +34,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
+use postgres_protocol::escape::escape_identifier;
 use postgres_protocol::message::backend::Message;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
@@ -372,27 +371,20 @@ pub async fn handle(
     cfg: PgConfig,
     slot_name: Option<String>,
 ) -> Result<()> {
-    // wal_segment_size + slot info come from a normal (non-replication)
-    // connection — physical replication mode forbids these queries, so wal-g
-    // opens the same kind of side connection in getCurrentWalInfo
-    let (seg_size, slot) = {
-        let mut q = ReplicationConn::connect_with(&cfg, false).await?;
-        let seg_size = query_wal_segment_size(&mut q).await?;
-        let slot = match slot_name.as_deref() {
-            Some(name) => query_slot_info(&mut q, name).await?,
-            None => SlotInfo {
-                exists: false,
-                restart_lsn: None,
-            },
-        };
-        (seg_size, slot)
-    };
+    tracing::info!(
+        target = "wal_receive",
+        "connecting to {}:{} as {}",
+        cfg.host,
+        cfg.port,
+        cfg.user
+    );
+    let mut conn = ReplicationConn::connect(&cfg).await?;
+    let seg_size = query_wal_segment_size(&mut conn).await?;
     segment::set_wal_segment_size(seg_size);
     tracing::info!(
         target = "wal_receive",
-        "wal_segment_size={seg_size} slot={} (exists={})",
-        slot_name.as_deref().unwrap_or("<none>"),
-        slot.exists
+        "wal_segment_size={seg_size} slot={}",
+        slot_name.as_deref().unwrap_or("<none>")
     );
 
     // Re-archive complete segments a prior crash left un-uploaded before the
@@ -400,15 +392,6 @@ pub async fn handle(
     // leftovers still need shipping)
     repush_leftover_segments(settings, &storage, archive_dir, seg_size).await?;
 
-    tracing::info!(
-        target = "wal_receive",
-        "connecting to {}:{} as {} (db={})",
-        cfg.host,
-        cfg.port,
-        cfg.user,
-        cfg.database
-    );
-    let mut conn = ReplicationConn::connect(&cfg).await?;
     let SystemIdentity {
         system_id: sysid,
         timeline: sys_timeline,
@@ -421,11 +404,13 @@ pub async fn handle(
     // recycle WAL below this, so a gap is possible if we fall behind, traded for
     // not pinning primary WAL
     let start_lsn = match slot_name.as_deref() {
-        Some(_) if slot.exists => slot.restart_lsn.map_or(xlogpos, |l| l.get()),
         Some(name) => {
-            conn.create_physical_replication_slot(name).await?;
-            tracing::info!(target = "wal_receive", "created replication slot {name}");
-            xlogpos
+            let slot = query_slot_info(&mut conn, name).await?;
+            if !slot.exists {
+                conn.create_physical_replication_slot(name).await?;
+                tracing::info!(target = "wal_receive", "created replication slot {name}");
+            }
+            slot.restart_lsn.map_or(xlogpos, NonZeroU64::get)
         }
         None => xlogpos,
     };
@@ -556,70 +541,62 @@ pub fn slot_name(vars: &crate::config::Vars) -> Result<Option<String>> {
     Ok(Some(name))
 }
 
-/// wal-g ValidateSlotName: 1-63 word characters `[0-9A-Za-z_]`
+/// PostgreSQL slot names allow only `[0-9a-z_]`, stricter than wal-g ValidateSlotName
 fn validate_slot_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 63
-        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     {
-        bail!("WALG_SLOTNAME {name:?} must be 1-63 characters of [0-9A-Za-z_]");
+        bail!("WALG_SLOTNAME {name:?} must be 1-63 characters of [0-9a-z_]");
     }
     Ok(())
 }
 
-/// Physical replication slot state read from `pg_replication_slots`
 struct SlotInfo {
     exists: bool,
     restart_lsn: Option<NonZeroU64>,
 }
 
-/// `wal_segment_size` from `pg_settings`. PG 10 and below report it in 8 KiB
-/// blocks; PG 11+ in bytes (wal-g GetWalSegmentBytes)
-async fn query_wal_segment_size(q: &mut ReplicationConn) -> Result<u64> {
-    let rows = q
-        .query_rows("SELECT setting FROM pg_settings WHERE name = 'wal_segment_size'")
-        .await?;
+async fn query_wal_segment_size(conn: &mut ReplicationConn) -> Result<u64> {
+    let rows = conn.query_rows("SHOW wal_segment_size").await?;
     let raw = rows
         .first()
         .and_then(|r| r.first())
         .and_then(|c| c.as_deref())
         .ok_or_else(|| anyhow!("server did not report wal_segment_size"))?;
-    let mut bytes: u64 = raw
-        .parse()
-        .with_context(|| format!("wal_segment_size={raw}"))?;
-    if q.server_pg_version() < 110000 {
-        bytes = bytes.saturating_mul(8192);
-    }
-    if bytes == 0 || !bytes.is_power_of_two() {
-        bail!("server wal_segment_size={bytes} is not a power of two");
-    }
-    Ok(bytes)
+    parse_wal_segment_size(raw).ok_or_else(|| anyhow!("invalid wal_segment_size: {raw}"))
 }
 
-/// Existence + restart_lsn of the named physical slot. Empty result = absent
-async fn query_slot_info(q: &mut ReplicationConn, slot_name: &str) -> Result<SlotInfo> {
-    // slot_name is validated to [0-9A-Za-z_], so inlining can't inject SQL
-    let sql = format!(
-        "SELECT active, restart_lsn FROM pg_catalog.pg_replication_slots WHERE slot_name = '{slot_name}'"
-    );
-    let rows = q.query_rows(&sql).await?;
-    match rows.first() {
-        None => Ok(SlotInfo {
+fn parse_wal_segment_size(raw: &str) -> Option<u64> {
+    let megabytes = if raw == "1GB" {
+        1024
+    } else {
+        raw.strip_suffix("MB")?.parse::<u64>().ok()?
+    };
+    (megabytes <= 1024 && megabytes.is_power_of_two()).then(|| megabytes * 1024 * 1024)
+}
+
+async fn query_slot_info(conn: &mut ReplicationConn, slot_name: &str) -> Result<SlotInfo> {
+    let ident = escape_identifier(slot_name);
+    let rows = conn
+        .query_rows(&format!("READ_REPLICATION_SLOT {ident}"))
+        .await?;
+    match rows.first().map(Vec::as_slice) {
+        Some([None, None, None]) => Ok(SlotInfo {
             exists: false,
             restart_lsn: None,
         }),
-        Some(cols) => {
-            let restart_lsn = cols
-                .get(1)
-                .and_then(|c| c.as_deref())
+        Some([Some(slot_type), restart_lsn, _]) if slot_type == "physical" => Ok(SlotInfo {
+            exists: true,
+            restart_lsn: restart_lsn
+                .as_deref()
                 .map(parse_pg_lsn)
                 .transpose()?
-                .and_then(NonZeroU64::new);
-            Ok(SlotInfo {
-                exists: true,
-                restart_lsn,
-            })
-        }
+                .and_then(NonZeroU64::new),
+        }),
+        _ => bail!("unexpected READ_REPLICATION_SLOT result for {slot_name}"),
     }
 }
 
@@ -704,7 +681,10 @@ async fn start_replication(
 ) -> Result<()> {
     let lsn = format_pg_lsn(start_lsn);
     let cmd = match slot_name {
-        Some(slot) => format!("START_REPLICATION SLOT {slot} PHYSICAL {lsn} TIMELINE {timeline}"),
+        Some(slot) => format!(
+            "START_REPLICATION SLOT {} PHYSICAL {lsn} TIMELINE {timeline}",
+            escape_identifier(slot)
+        ),
         None => format!("START_REPLICATION {lsn} TIMELINE {timeline}"),
     };
     conn.send_query(&cmd).await?;
@@ -982,6 +962,15 @@ mod tests {
     }
 
     #[test]
+    fn parses_reported_wal_segment_size() {
+        assert_eq!(parse_wal_segment_size("1MB"), Some(1 << 20));
+        assert_eq!(parse_wal_segment_size("16MB"), Some(16 << 20));
+        assert_eq!(parse_wal_segment_size("1GB"), Some(1 << 30));
+        assert_eq!(parse_wal_segment_size("24MB"), None);
+        assert_eq!(parse_wal_segment_size("2048MB"), None);
+    }
+
+    #[test]
     fn slot_name_validation() {
         assert!(validate_slot_name("walg").is_ok());
         assert!(validate_slot_name("standby_1").is_ok());
@@ -989,6 +978,7 @@ mod tests {
         assert!(validate_slot_name("").is_err());
         assert!(validate_slot_name(&"a".repeat(64)).is_err());
         assert!(validate_slot_name("bad-name").is_err());
+        assert!(validate_slot_name("Upper").is_err());
         assert!(validate_slot_name("bad name").is_err());
         assert!(validate_slot_name("inject'; DROP").is_err());
     }

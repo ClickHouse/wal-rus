@@ -197,25 +197,31 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
 
 pub struct Reader<R> {
     inner: TarReader<R>,
+    allow_missing_end_marker: bool,
 }
 
 impl<R: AsyncRead + Unpin + Send> Reader<R> {
     pub fn new(inner: R) -> Self {
         Self {
             inner: TarReader::new(inner),
+            allow_missing_end_marker: false,
         }
+    }
+
+    pub(super) fn allow_missing_end_marker(mut self) -> Self {
+        self.allow_missing_end_marker = true;
+        self
     }
 
     /// Next member and its body. Unread body bytes are skipped on the next call
     pub async fn next(&mut self) -> io::Result<Option<(Entry, Body<'_, R>)>> {
         let frame = match self.inner.next_frame().await {
             Ok(Some(frame)) => frame,
-            // PG 14 & older BASE_BACKUP omit end marker, pg_basebackup appends it
-            Ok(None)
-            | Err(FrameError {
+            Ok(None) => return Ok(None),
+            Err(FrameError {
                 inner: FrameErrorInner::MissingEndMarker,
                 ..
-            }) => return Ok(None),
+            }) if self.allow_missing_end_marker => return Ok(None),
             Err(e) => return Err(io_err(e)),
         };
         let h = frame.header;
@@ -457,10 +463,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reader_accepts_missing_end_marker() {
+    async fn missing_end_marker_requires_opt_in() {
         let mut tar_bytes = build(&[(Entry::new("f", Kind::Regular, 1, 0o600, 0), b"x")]).await;
         tar_bytes.truncate(tar_bytes.len() - 2 * BLOCK_SIZE);
         let mut r = Reader::new(tar_bytes.as_slice());
+        assert_eq!(r.next().await.unwrap().unwrap().0.path, "f");
+        assert!(r.next().await.is_err());
+
+        let mut r = Reader::new(tar_bytes.as_slice()).allow_missing_end_marker();
         assert_eq!(r.next().await.unwrap().unwrap().0.path, "f");
         assert!(r.next().await.unwrap().is_none());
     }

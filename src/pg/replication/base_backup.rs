@@ -1,7 +1,6 @@
 //! BASE_BACKUP issuer + archive-iteration pump
 //!
-//! PG14- per-tablespace CopyOut sessions; PG15+ tagged CopyData ('d'/'p'/'n'/'m')
-//! within a singleton CopyOut. Mirrors wal-g PR #2262
+//! Tagged CopyData ('d'/'p'/'n'/'m') within one CopyOut
 //!
 //! Design: a tokio task owns the connection and drives the protocol forward,
 //! emitting BackupEvents over a tokio mpsc channel. The controller spawns
@@ -26,10 +25,7 @@ pub struct BaseBackupOpts {
     pub no_verify_checksums: bool,
     pub max_rate_kib: Option<i32>,
     /// Include WAL segments covering `[start_lsn, end_lsn]` inside the
-    /// data-dir archive. PG15+ paren-form: `WAL true`. PG14- positional
-    /// form: bare `WAL` keyword (presence ≡ true). With this on, a
-    /// downstream standby reaches consistent recovery from the tar
-    /// alone, no `restore_command` needed for the bootstrap window
+    /// data-dir archive so a standby can reach consistency without fetching WAL
     pub wal: bool,
 }
 
@@ -70,8 +66,7 @@ pub struct Tablespace {
 }
 
 impl Tablespace {
-    /// First row of the BASE_BACKUP tablespace list represents the data dir
-    /// itself (NULL oid, NULL path); user tablespaces have non-zero oids
+    /// PostgreSQL reports a NULL OID for the data directory
     pub fn is_default(&self) -> bool {
         self.oid == 0
     }
@@ -200,8 +195,7 @@ async fn run_inner(
     opts: BaseBackupOpts,
     events: &mpsc::Sender<Result<BackupEvent>>,
 ) -> Result<()> {
-    let pg_version = conn.server_pg_version();
-    let cmd = build_base_backup_sql(&opts, pg_version);
+    let cmd = build_base_backup_sql(&opts);
     tracing::debug!(target = "base_backup", "issuing: {cmd}");
     conn.send_query(&cmd).await?;
 
@@ -216,11 +210,7 @@ async fn run_inner(
         return Ok(());
     }
 
-    if pg_version >= 150000 {
-        stream_archives_v15(conn, events, &tablespaces).await?;
-    } else {
-        stream_archives_compat(conn, events, &tablespaces).await?;
-    }
+    stream_archives(conn, events, &tablespaces).await?;
 
     let (end_lsn, end_timeline) = read_lsn_row(conn).await.context("read end info")?;
     expect_command_complete(conn).await?;
@@ -235,45 +225,27 @@ async fn run_inner(
     Ok(())
 }
 
-fn build_base_backup_sql(opts: &BaseBackupOpts, pg_version: i32) -> String {
+fn build_base_backup_sql(opts: &BaseBackupOpts) -> String {
     let label = quote_pg_str(&opts.label);
-    if pg_version >= 150000 {
-        let mut parts: Vec<String> = vec![format!("LABEL {label}")];
-        parts.push(format!(
-            "CHECKPOINT '{}'",
-            if opts.fast_checkpoint {
-                "fast"
-            } else {
-                "spread"
-            }
-        ));
-        parts.push(format!("WAL {}", opts.wal));
-        parts.push("TABLESPACE_MAP true".into());
-        parts.push("MANIFEST 'no'".into());
-        if opts.no_verify_checksums {
-            parts.push("VERIFY_CHECKSUMS false".into());
-        }
-        if let Some(rate) = opts.max_rate_kib {
-            parts.push(format!("MAX_RATE {rate}"));
-        }
-        format!("BASE_BACKUP ({})", parts.join(", "))
-    } else {
-        let mut parts: Vec<String> = vec![format!("LABEL {label}")];
+    let mut parts: Vec<String> = vec![format!("LABEL {label}")];
+    parts.push(format!(
+        "CHECKPOINT '{}'",
         if opts.fast_checkpoint {
-            parts.push("FAST".into());
+            "fast"
+        } else {
+            "spread"
         }
-        if opts.wal {
-            parts.push("WAL".into());
-        }
-        parts.push("TABLESPACE_MAP".into());
-        if opts.no_verify_checksums {
-            parts.push("NOVERIFY_CHECKSUMS".into());
-        }
-        if let Some(rate) = opts.max_rate_kib {
-            parts.push(format!("MAX_RATE {rate}"));
-        }
-        format!("BASE_BACKUP {}", parts.join(" "))
+    ));
+    parts.push(format!("WAL {}", opts.wal));
+    parts.push("TABLESPACE_MAP true".into());
+    parts.push("MANIFEST 'no'".into());
+    if opts.no_verify_checksums {
+        parts.push("VERIFY_CHECKSUMS false".into());
     }
+    if let Some(rate) = opts.max_rate_kib {
+        parts.push(format!("MAX_RATE {rate}"));
+    }
+    format!("BASE_BACKUP ({})", parts.join(", "))
 }
 
 fn quote_pg_str(s: &str) -> String {
@@ -324,83 +296,7 @@ async fn read_tablespaces(conn: &mut ReplicationConn) -> Result<Vec<Tablespace>>
     Ok(out)
 }
 
-async fn stream_archives_compat(
-    conn: &mut ReplicationConn,
-    events: &mpsc::Sender<Result<BackupEvent>>,
-    tablespaces: &[Tablespace],
-) -> Result<()> {
-    // PG14-: per-tablespace CopyOut, one per row in the tablespace result set.
-    // PG sends the data dir first (NULL oid row -> base.tar), then user
-    // tablespaces in result-set order. We mirror that order exactly so the
-    // CopyOut framing matches what we expect to read
-    for ts in tablespaces {
-        let meta = if ts.is_default() {
-            ArchiveMeta {
-                name: "base.tar".into(),
-                oid: 0,
-                path: String::new(),
-            }
-        } else {
-            ArchiveMeta {
-                name: format!("{}.tar", ts.oid),
-                oid: ts.oid,
-                path: ts.location.clone(),
-            }
-        };
-        emit_compat_archive(conn, events, meta).await?;
-    }
-    Ok(())
-}
-
-async fn emit_compat_archive(
-    conn: &mut ReplicationConn,
-    events: &mpsc::Sender<Result<BackupEvent>>,
-    meta: ArchiveMeta,
-) -> Result<()> {
-    // expect CopyOutResponse before any CopyData
-    match conn.recv_message().await? {
-        Message::CopyOutResponse(_) => {}
-        Message::ErrorResponse(e) => bail!("compat copy-out: {}", error_message(&e)),
-        m => bail!("compat copy-out: unexpected message {:?}", message_kind(&m)),
-    }
-    let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(8);
-    if events
-        .send(Ok(BackupEvent::Archive { meta, body: rx }))
-        .await
-        .is_err()
-    {
-        return Ok(());
-    }
-    loop {
-        match conn.recv_message().await? {
-            Message::CopyData(d) => {
-                if tx.send(Ok(d.into_bytes())).await.is_err() {
-                    drop(tx);
-                    return drain_until_copy_done(conn).await;
-                }
-            }
-            Message::CopyDone => return Ok(()),
-            Message::ErrorResponse(e) => {
-                let _ = tx.send(Err(std::io::Error::other(error_message(&e)))).await;
-                bail!("compat copy: server error");
-            }
-            m => bail!("compat copy: unexpected message {:?}", message_kind(&m)),
-        }
-    }
-}
-
-async fn drain_until_copy_done(conn: &mut ReplicationConn) -> Result<()> {
-    loop {
-        match conn.recv_message().await? {
-            Message::CopyData(_) => continue,
-            Message::CopyDone => return Ok(()),
-            Message::ErrorResponse(e) => bail!("drain: {}", error_message(&e)),
-            m => bail!("drain: unexpected message {:?}", message_kind(&m)),
-        }
-    }
-}
-
-async fn stream_archives_v15(
+async fn stream_archives(
     conn: &mut ReplicationConn,
     events: &mpsc::Sender<Result<BackupEvent>>,
     tablespaces: &[Tablespace],
@@ -408,9 +304,9 @@ async fn stream_archives_v15(
     // singleton CopyOutResponse opens; tagged CopyData inside until CopyDone
     match conn.recv_message().await? {
         Message::CopyOutResponse(_) => {}
-        Message::ErrorResponse(e) => bail!("v15 copy-out open: {}", error_message(&e)),
+        Message::ErrorResponse(e) => bail!("base backup copy-out open: {}", error_message(&e)),
         m => bail!(
-            "v15 copy-out open: unexpected message {:?}",
+            "base backup copy-out open: unexpected message {:?}",
             message_kind(&m)
         ),
     }
@@ -423,7 +319,7 @@ async fn stream_archives_v15(
             Message::CopyData(d) => {
                 let bytes = d.into_bytes();
                 if bytes.is_empty() {
-                    bail!("v15 copy: empty CopyData payload");
+                    bail!("base backup copy: empty CopyData payload");
                 }
                 let tag = bytes[0];
                 let body = bytes.slice(1..);
@@ -441,7 +337,7 @@ async fn stream_archives_v15(
                     b'p' => {} // progress counter, ignored
                     b'n' => {
                         if in_manifest {
-                            bail!("v15 copy: 'n' tag inside manifest stream");
+                            bail!("base backup copy: 'n' tag inside manifest stream");
                         }
                         // dropping prior tx (if any) signals EOF on prior archive reader
                         let (name, path) = parse_archive_header(&body)?;
@@ -466,12 +362,18 @@ async fn stream_archives_v15(
                         in_manifest = true;
                         let _ = current_tx.take();
                     }
-                    other => bail!("v15 copy: unexpected CopyData tag {:?}", other as char),
+                    other => bail!(
+                        "base backup copy: unexpected CopyData tag {:?}",
+                        other as char
+                    ),
                 }
             }
             Message::CopyDone => return Ok(()),
-            Message::ErrorResponse(e) => bail!("v15 copy: {}", error_message(&e)),
-            m => bail!("v15 copy: unexpected message {:?}", message_kind(&m)),
+            Message::ErrorResponse(e) => bail!("base backup copy: {}", error_message(&e)),
+            m => bail!(
+                "base backup copy: unexpected message {:?}",
+                message_kind(&m)
+            ),
         }
     }
 }
@@ -533,10 +435,7 @@ mod tests {
     use tokio::io::AsyncBufReadExt as _BufReadExt;
     use tokio::io::AsyncReadExt as _ReadExt;
 
-    /// Regression: PG can send empty CopyData frames (eg sparse-file padding
-    /// boundaries); the channel-fed reader must not treat them as EOF.
-    /// Bug discovered on PG 13 BASE_BACKUP where a 1.5 KB tar replaced what
-    /// should have been a 50 MB data dir
+    /// Empty archive chunks must not signal EOF
     #[tokio::test]
     async fn channel_reader_skips_empty_payloads() {
         let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(16);
@@ -651,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn build_sql_v15_paren_form() {
+    fn build_base_backup_command() {
         let opts = BaseBackupOpts {
             label: "walrus".into(),
             fast_checkpoint: true,
@@ -659,7 +558,7 @@ mod tests {
             max_rate_kib: None,
             wal: false,
         };
-        let s = build_base_backup_sql(&opts, 150000);
+        let s = build_base_backup_sql(&opts);
         assert!(s.starts_with("BASE_BACKUP ("));
         assert!(s.contains("LABEL 'walrus'"));
         assert!(s.contains("CHECKPOINT 'fast'"));
@@ -668,11 +567,10 @@ mod tests {
         assert!(!s.contains("VERIFY_CHECKSUMS"));
     }
 
-    /// PG15+ `WAL true` flips the option from default-false to inlining
-    /// WAL segments in the data-dir tar. Server parses via `defGetBoolean`
-    /// so the lowercase literal is required
+    /// `WAL true` flips the option from default-false to inlining
+    /// WAL segments in the data-dir tar
     #[test]
-    fn build_sql_v15_wal_true() {
+    fn build_base_backup_command_with_wal() {
         let opts = BaseBackupOpts {
             label: "walrus".into(),
             fast_checkpoint: true,
@@ -680,46 +578,9 @@ mod tests {
             max_rate_kib: None,
             wal: true,
         };
-        let s = build_base_backup_sql(&opts, 150000);
+        let s = build_base_backup_sql(&opts);
         assert!(s.contains("WAL true"));
         assert!(!s.contains("WAL false"));
-    }
-
-    #[test]
-    fn build_sql_compat_form() {
-        let opts = BaseBackupOpts {
-            label: "walrus".into(),
-            fast_checkpoint: true,
-            no_verify_checksums: true,
-            max_rate_kib: Some(8192),
-            wal: false,
-        };
-        let s = build_base_backup_sql(&opts, 140005);
-        assert!(s.starts_with("BASE_BACKUP "));
-        assert!(!s.contains("("));
-        assert!(s.contains("LABEL 'walrus'"));
-        assert!(s.contains("FAST"));
-        assert!(s.contains("TABLESPACE_MAP"));
-        assert!(s.contains("NOVERIFY_CHECKSUMS"));
-        assert!(s.contains("MAX_RATE 8192"));
-        // bare `WAL` keyword omitted when off (PG12-14 grammar: presence ≡ true)
-        assert!(!s.split_whitespace().any(|tok| tok == "WAL"));
-    }
-
-    /// PG14- positional form has no `WAL false` spelling — keyword's
-    /// presence alone toggles inline-WAL on
-    #[test]
-    fn build_sql_compat_wal_true() {
-        let opts = BaseBackupOpts {
-            label: "walrus".into(),
-            fast_checkpoint: false,
-            no_verify_checksums: false,
-            max_rate_kib: None,
-            wal: true,
-        };
-        let s = build_base_backup_sql(&opts, 140005);
-        assert!(s.starts_with("BASE_BACKUP "));
-        assert!(s.split_whitespace().any(|tok| tok == "WAL"));
     }
 
     #[test]
@@ -788,15 +649,6 @@ mod tests {
         write_msg(buf, b'D', &body);
     }
 
-    fn fake_data_row_nulls(buf: &mut BytesMut, ncols: u16) {
-        let mut body = BytesMut::new();
-        body.put_i16(ncols as i16);
-        for _ in 0..ncols {
-            body.put_i32(-1);
-        }
-        write_msg(buf, b'D', &body);
-    }
-
     fn fake_command_complete(buf: &mut BytesMut, tag: &str) {
         let mut body = BytesMut::new();
         write_cstr(&mut body, tag);
@@ -835,10 +687,10 @@ mod tests {
         v
     }
 
-    /// Drives a scripted PG15+ BASE_BACKUP response and verifies our pump emits
+    /// Drives a scripted BASE_BACKUP response and verifies our pump emits
     /// the expected archives + finish info
     #[tokio::test]
-    async fn v15_pump_streams_data_dir() {
+    async fn pump_streams_data_dir() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -885,7 +737,7 @@ mod tests {
         });
 
         let client = TcpStream::connect(addr).await.unwrap();
-        let conn = ReplicationConn::from_test_socket(client, 160003);
+        let conn = ReplicationConn::from_test_socket(client);
 
         let (tx, mut rx) = mpsc::channel::<anyhow::Result<BackupEvent>>(2);
         let opts = BaseBackupOpts {
@@ -927,88 +779,5 @@ mod tests {
         assert_eq!(archives[0].0, "base.tar");
         assert_eq!(archives[0].1, b"hello-tar-bytes-1and-more-2");
         assert_eq!(finish_lsn, Some(0x0300_1000));
-    }
-
-    /// PG14- compat path: per-tablespace CopyOuts in the order PG sends them —
-    /// one user tablespace first, then the default (data dir / base.tar) last.
-    /// Confirmed against PG13/14 source (basebackup.c: tablespaces list
-    /// appends the default tablespace at the tail before iterating)
-    #[tokio::test]
-    async fn compat_pump_orders_tablespace_then_base() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = BytesMut::new();
-
-            fake_row_description(&mut buf, &["recptr", "tli"]);
-            fake_data_row(&mut buf, &[b"0/4000000", b"2"]);
-            fake_command_complete(&mut buf, "BASE_BACKUP");
-
-            // tablespace list: one user TS, then the default (NULL oid / NULL location)
-            fake_row_description(&mut buf, &["spcoid", "spclocation", "size"]);
-            fake_data_row(&mut buf, &[b"16384", b"/var/lib/pg/ts1", b"4096"]);
-            fake_data_row_nulls(&mut buf, 3);
-            fake_command_complete(&mut buf, "BASE_BACKUP");
-
-            // CopyOuts in same order: user TS, then base
-            fake_copy_out_response(&mut buf, 0);
-            fake_copy_data(&mut buf, b"tablespace-bytes");
-            fake_copy_done(&mut buf);
-
-            fake_copy_out_response(&mut buf, 0);
-            fake_copy_data(&mut buf, b"basetar-bytes");
-            fake_copy_done(&mut buf);
-
-            fake_row_description(&mut buf, &["recptr", "tli"]);
-            fake_data_row(&mut buf, &[b"0/4000100", b"2"]);
-            fake_command_complete(&mut buf, "BASE_BACKUP");
-
-            fake_command_complete(&mut buf, "BASE_BACKUP");
-            fake_ready_for_query(&mut buf);
-
-            sock.write_all(&buf).await.unwrap();
-            let _ = tokio::time::timeout(Duration::from_millis(500), async {
-                let mut tmp = [0u8; 4096];
-                let _ = sock.read(&mut tmp).await;
-            })
-            .await;
-        });
-
-        let client = TcpStream::connect(addr).await.unwrap();
-        let conn = ReplicationConn::from_test_socket(client, 140005);
-
-        let (tx, mut rx) = mpsc::channel::<anyhow::Result<BackupEvent>>(2);
-        let opts = BaseBackupOpts::default();
-        let pump = tokio::spawn(run_base_backup(conn, opts, tx));
-
-        let mut archives: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut finish: Option<u64> = None;
-        while let Some(evt) = rx.recv().await {
-            match evt.unwrap() {
-                BackupEvent::Start(info) => {
-                    assert_eq!(info.tablespaces.len(), 2);
-                    assert_eq!(info.tablespaces[0].oid, 16384);
-                    assert_eq!(info.tablespaces[1].oid, 0, "default tablespace last");
-                }
-                BackupEvent::Archive { meta, mut body } => {
-                    let mut data = Vec::new();
-                    while let Some(chunk) = body.recv().await {
-                        data.extend_from_slice(&chunk.unwrap());
-                    }
-                    archives.push((meta.name, data));
-                }
-                BackupEvent::Finish(info) => finish = Some(info.end_lsn),
-            }
-        }
-        pump.await.unwrap();
-
-        assert_eq!(archives.len(), 2);
-        assert_eq!(archives[0].0, "16384.tar");
-        assert_eq!(archives[0].1, b"tablespace-bytes");
-        assert_eq!(archives[1].0, "base.tar");
-        assert_eq!(archives[1].1, b"basetar-bytes");
-        assert_eq!(finish, Some(0x0400_0100));
     }
 }
