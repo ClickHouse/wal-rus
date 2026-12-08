@@ -52,9 +52,7 @@ pub enum ReadLocationsError {
 pub struct WalParser {
     current_record_data: Vec<u8>,
     has_current_record_beginning: bool,
-    /// `XLogPageHeader.magic` observed on most recent valid page. Drives
-    /// FPI bit-layout selection (PG 15 reshuffled bimg_info). `None`
-    /// before any page is parsed; defaults to PG-14 layout when missing
+    /// `XLogPageHeader.magic` of most recent valid page
     page_magic: Option<u16>,
 }
 
@@ -69,8 +67,7 @@ impl WalParser {
 
     /// Seed a parser with the leftover head of a record that continues past
     /// where parsing stopped (wal-g `LoadWalParserFromCurrentRecordHead`).
-    /// Used to resume cross-segment stitching from a delta sidecar's stored
-    /// head. `page_magic` repopulates from the first page parsed afterward
+    /// Used to resume cross-segment stitching from a delta sidecar's stored head
     pub fn from_current_record_head(head: Vec<u8>) -> Self {
         let mut p = Self::new();
         p.set_current_record_data(head);
@@ -90,10 +87,8 @@ impl WalParser {
         self.has_current_record_beginning
     }
 
-    /// Most recent page magic observed. Defaults to PG-14 layout if no
-    /// page header has been seen yet
-    pub fn page_magic(&self) -> u16 {
-        self.page_magic.unwrap_or(super::types::XLP_PAGE_MAGIC_PG14)
+    pub fn page_magic(&self) -> Option<u16> {
+        self.page_magic
     }
 
     /// Parse all records starting on `page_data` (exactly one 8 KiB page).
@@ -141,8 +136,7 @@ impl WalParser {
         // state.rs returns owned records — the input slices it parses
         // from are scratch buffers that don't outlive this function,
         // so we materialise.
-        let current_record =
-            parse_record_from_bytes(&current_record_data, self.page_magic())?.into_owned();
+        let current_record = parse_record_from_bytes(&current_record_data)?.into_owned();
 
         let mut records = Vec::with_capacity(page.records.len() + 1);
         records.push(current_record);
@@ -196,7 +190,7 @@ impl WalParser {
         if self.has_current_record_beginning {
             let mut joined = self.current_record_data.clone();
             joined.extend_from_slice(&remaining_data);
-            if let Ok(record) = parse_record_from_bytes(&joined, self.page_magic())
+            if let Ok(record) = parse_record_from_bytes(&joined)
                 && record.is_wal_switch()
             {
                 return Ok(XLogPage {
@@ -233,8 +227,6 @@ impl WalParser {
         Ok(Self {
             current_record_data: data,
             has_current_record_beginning: has,
-            // save/load format is unchanged; page_magic is repopulated
-            // from the first page header observed after load
             page_magic: None,
         })
     }
@@ -245,7 +237,6 @@ fn read_xlog_page_inner(
     header: XLogPageHeader,
     remaining_data: Vec<u8>,
 ) -> Result<XLogPage<'static>, ParsePageError> {
-    let page_magic = header.magic;
     let mut records = Vec::new();
     loop {
         let res = try_read_xlog_record_data(ar);
@@ -260,7 +251,7 @@ fn read_xlog_page_inner(
                     });
                 }
                 if whole {
-                    let record = parse_record_from_bytes(&data, page_magic)?.into_owned();
+                    let record = parse_record_from_bytes(&data)?.into_owned();
                     let is_switch = record.is_wal_switch();
                     records.push(record);
                     if is_switch {
@@ -334,7 +325,6 @@ pub struct SegmentBoundary {
     pub leading_tail: Vec<u8>,
     pub trailing_head: Vec<u8>,
     pub trailing_is_record_start: bool,
-    pub page_magic: u16,
 }
 
 /// Parse one WAL segment buffer with a fresh parser, emitting in-segment block
@@ -373,7 +363,6 @@ pub fn walk_segment_locations<F: FnMut(BlockLocation)>(
         leading_tail: leading_tail.unwrap_or_default(),
         trailing_head: parser.current_record_data().to_vec(),
         trailing_is_record_start: parser.has_current_record_beginning(),
-        page_magic: parser.page_magic(),
     })
 }
 
@@ -419,7 +408,6 @@ pub fn process_locations_from_page<F: FnMut(BlockLocation)>(
     let want = core::cmp::min(header.remaining_data_len as usize, WAL_PAGE_SIZE as usize);
     let take_n = want.min(ar.buf.len());
     let remaining_data = ar.take(take_n, "pageRemainingData")?;
-    let page_magic = header.magic;
 
     // Short tail: prev record continues but we ran out of bytes — buffer
     // & wait for the next page (matches parse_records_from_page)
@@ -442,28 +430,27 @@ pub fn process_locations_from_page<F: FnMut(BlockLocation)>(
         if rec_header.total_record_length as usize != stitched.len() {
             return Err(ParseError::ContinuationNotFound.into());
         }
-        for_each_block_location_in_record(&stitched, page_magic, &mut f)?;
+        for_each_block_location_in_record(&stitched, &mut f)?;
         // WAL_SWITCH: rest of page (and segment) is padding
         if rec_header.resource_manager_id == RmId::Xlog as u8
             && (rec_header.info & !XLR_INFO_MASK) == X_LOG_SWITCH
         {
             return Ok(None);
         }
-        walk_locations_xlog_page_inner(parser, &mut ar, page_magic, f)?;
+        walk_locations_xlog_page_inner(parser, &mut ar, f)?;
         return Ok(None);
     }
 
     // No buffered beginning: `stitched` is the tail of a record that began
     // before this parser started. Walk the page's own records, then surface
     // the orphan tail for cross-segment stitching
-    walk_locations_xlog_page_inner(parser, &mut ar, page_magic, f)?;
+    walk_locations_xlog_page_inner(parser, &mut ar, f)?;
     Ok((!stitched.is_empty()).then_some(stitched))
 }
 
 fn walk_locations_xlog_page_inner<F: FnMut(BlockLocation)>(
     parser: &mut WalParser,
     ar: &mut AlignedReader<'_>,
-    page_magic: u16,
     mut f: F,
 ) -> Result<(), ParsePageError> {
     loop {
@@ -474,7 +461,7 @@ fn walk_locations_xlog_page_inner<F: FnMut(BlockLocation)>(
                 }
                 if whole {
                     let rec_header = read_xlog_record_header(&mut data.as_slice())?;
-                    for_each_block_location_in_record(&data, page_magic, &mut f)?;
+                    for_each_block_location_in_record(&data, &mut f)?;
                     if rec_header.resource_manager_id == RmId::Xlog as u8
                         && (rec_header.info & !XLR_INFO_MASK) == X_LOG_SWITCH
                     {
@@ -730,7 +717,7 @@ mod tests {
     }
 
     use crate::types::{
-        XLP_FIRST_IS_CONT_RECORD, XLP_LONG_HEADER, XLP_PAGE_MAGIC_PG14, XLR_BLOCK_ID_DATA_LONG,
+        XLP_FIRST_IS_CONT_RECORD, XLP_LONG_HEADER, XLP_PAGE_MAGIC_PG15, XLR_BLOCK_ID_DATA_LONG,
     };
 
     const PAGE: usize = WAL_PAGE_SIZE as usize;
@@ -739,7 +726,7 @@ mod tests {
     /// prev-record tail (0 = none)
     fn long_page_header(remaining: u32) -> Vec<u8> {
         let mut h = Vec::new();
-        h.extend_from_slice(&XLP_PAGE_MAGIC_PG14.to_le_bytes());
+        h.extend_from_slice(&XLP_PAGE_MAGIC_PG15.to_le_bytes());
         h.extend_from_slice(&XLP_LONG_HEADER.to_le_bytes());
         h.extend_from_slice(&1u32.to_le_bytes()); // timeline
         h.extend_from_slice(&0u64.to_le_bytes()); // page_address
@@ -753,7 +740,7 @@ mod tests {
     /// 20-byte short page header (mid-segment pages)
     fn short_page_header(info: u16, remaining: u32) -> Vec<u8> {
         let mut h = Vec::new();
-        h.extend_from_slice(&XLP_PAGE_MAGIC_PG14.to_le_bytes());
+        h.extend_from_slice(&XLP_PAGE_MAGIC_PG15.to_le_bytes());
         h.extend_from_slice(&info.to_le_bytes());
         h.extend_from_slice(&1u32.to_le_bytes()); // timeline
         h.extend_from_slice(&(PAGE as u64).to_le_bytes()); // page_address
@@ -812,7 +799,7 @@ mod tests {
         assert!(tail1.is_empty());
         assert!(recs1.is_empty(), "record incomplete after first page");
         assert!(parser.has_current_record_beginning());
-        assert_eq!(parser.page_magic(), XLP_PAGE_MAGIC_PG14);
+        assert_eq!(parser.page_magic(), Some(XLP_PAGE_MAGIC_PG15));
 
         let (tail2, recs2) = parser.parse_records_from_page(&page2).unwrap();
         assert!(tail2.is_empty());
@@ -900,7 +887,7 @@ mod tests {
         // Stitch head + tail → the boundary record's block
         let mut data = a.trailing_head.clone();
         data.extend_from_slice(&b.leading_tail);
-        let rec = parse_record_from_bytes(&data, a.page_magic).unwrap();
+        let rec = parse_record_from_bytes(&data).unwrap();
         assert_eq!(extract_block_locations(std::slice::from_ref(&rec)), want);
     }
 

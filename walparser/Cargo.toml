@@ -1,6 +1,6 @@
 [package]
 name = "pg-walparser"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 description = "PostgreSQL WAL (XLOG) record parser, no_std + alloc"

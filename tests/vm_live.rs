@@ -1,7 +1,7 @@
 //! Live-PG integration tests, gated on the `vm-test` cargo feature.
 //!
 //! Reads PGHOST/PGPORT/PGUSER/PGDATABASE from the environment so the VM
-//! launcher script can target a specific cluster (PG 13–18). For trust-auth
+//! launcher script can target a specific cluster. For trust-auth
 //! local Debian clusters, PGUSER=postgres and PGPASSWORD unset.
 //!
 //! # Delta-apply live exercise
@@ -138,7 +138,7 @@ async fn backup_push_fetch_against_live_pg() {
     );
     let v = std::fs::read_to_string(&pg_version_path).unwrap();
     let major: u32 = v.trim().parse().expect("PG_VERSION integer");
-    assert!((13..=30).contains(&major), "unexpected PG_VERSION={v}");
+    assert!(major >= 15, "unexpected PG_VERSION={v}");
 
     // files_metadata.json should exist and parse, with at least PG_VERSION listed
     let mut fm_path = None;
@@ -183,9 +183,7 @@ async fn backup_push_fetch_against_live_pg() {
     assert!(!v2.sentinel.files_metadata_disabled);
 }
 
-/// PG 14 (5434) and PG 15 (5435) on the VM carry pre-existing user
-/// tablespaces. Pre-Phase-B behavior was to bail before any upload;
-/// Phase B should now push, fetch, and recreate the tablespace symlinks
+/// Exercise tablespace restore when the VM cluster has user tablespaces
 #[tokio::test]
 async fn backup_with_user_tablespace_against_live_pg() {
     let dir = tempfile::tempdir().unwrap();
@@ -351,7 +349,7 @@ async fn encrypted_backup_push_fetch_against_live_pg() {
         .expect("encrypted backup-fetch with correct key");
     let v = std::fs::read_to_string(restore.join("PG_VERSION")).unwrap();
     let major: u32 = v.trim().parse().expect("PG_VERSION integer");
-    assert!((13..=30).contains(&major), "unexpected PG_VERSION={v}");
+    assert!(major >= 15, "unexpected PG_VERSION={v}");
 
     // Wrong-key fetch must error with a crypto-flavored message
     let wrong = dir.path().join("restore-wrong");
@@ -381,7 +379,7 @@ async fn retain_full_one_against_live_pg() {
     let s = settings_for(storage_dir.to_str().unwrap());
     let store = Arc::new(FsStorage::new(&storage_dir).unwrap()) as Arc<dyn Storage>;
 
-    // Two full backups, serialized. Each backup-push's pg_stop_backup advances
+    // Two full backups, serialized. Each backup-push's pg_backup_stop advances
     // the LSN, so the second backup's name sorts strictly after the first
     for _ in 0..2 {
         backup::push::handle(&s, store.clone(), default_push_args(), pg_cfg())
@@ -704,8 +702,7 @@ async fn wal_receive_archives_segment_against_live_pg() {
     };
     for _ in 0..3 {
         // transactional=true: commit flushes the record so the walsender
-        // streams it promptly. 3-arg form is compatible with PG 13+ (the
-        // `flush` arg only exists on PG 16+)
+        // streams it promptly. `flush` argument needs PG17
         psql("SELECT pg_logical_emit_message(true, 'walrus', repeat('x', 8 * 1024 * 1024))");
         psql("SELECT pg_switch_wal()");
         tokio::time::sleep(Duration::from_millis(500)).await;

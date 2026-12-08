@@ -124,7 +124,7 @@ wal_keep_size = 1GB
 EOF
 }
 
-# initdb's default pg_hba trusts local replication on PG 13+, but make it
+# initdb trusts local replication by default, but make it
 # explicit & idempotent so the lane survives template-pg_hba changes.
 pg_hba_replication() {
     if ! grep -qE '^[[:space:]]*local[[:space:]]+replication[[:space:]]+all[[:space:]]+trust' "$PGDATA/pg_hba.conf"; then
@@ -154,17 +154,10 @@ pg_drop() {
     rm -rf "$PGDATA"
 }
 
-# PG 12+ uses recovery.signal + postgresql.conf; older versions use
-# recovery.conf. walrus supports PG 13+ so the signal-file branch is the only
-# one currently exercised, but keep the older branch for forward-compat.
 pg_recovery_conf() {
     local restore_cmd=$1
-    if [ "${PG_VERSION:-13}" -ge 12 ]; then
-        touch "$PGDATA/recovery.signal"
-        printf 'restore_command = %s\n' "'$restore_cmd'" >>"$PGDATA/postgresql.conf"
-    else
-        printf 'restore_command = %s\n' "'$restore_cmd'" >"$PGDATA/recovery.conf"
-    fi
+    touch "$PGDATA/recovery.signal"
+    printf 'restore_command = %s\n' "'$restore_cmd'" >>"$PGDATA/postgresql.conf"
 }
 
 # Re-export so child processes inherit a clean env. Avoid hard-coding

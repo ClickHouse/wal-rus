@@ -91,19 +91,17 @@ pub struct ReplicationConn {
     socket: Box<dyn SocketStream>,
     rx: BytesMut,
     tx: BytesMut,
-    pub server_version_num: i32,
     pub server_params: Vec<(String, String)>,
     pub tls: bool,
 }
 
 impl ReplicationConn {
     #[cfg(test)]
-    pub(crate) fn from_test_socket(socket: TcpStream, server_version_num: i32) -> Self {
+    pub(crate) fn from_test_socket(socket: TcpStream) -> Self {
         Self {
             socket: Box::new(socket),
             rx: BytesMut::with_capacity(64 * 1024),
             tx: BytesMut::with_capacity(8 * 1024),
-            server_version_num,
             server_params: vec![("server_version".into(), "16.3".into())],
             tls: false,
         }
@@ -114,10 +112,8 @@ impl ReplicationConn {
         Self::connect_with(cfg, true).await
     }
 
-    /// Connect with or without the `replication` startup parameter. A normal
-    /// (non-replication) connection is needed to read `wal_segment_size` and
-    /// `pg_replication_slots`, which physical replication mode forbids — wal-g
-    /// opens the same kind of side connection in `getCurrentWalInfo`
+    /// Connect with or without the `replication` startup parameter. Filesystem
+    /// backups use a normal SQL session for `pg_backup_start` and `pg_backup_stop`
     pub async fn connect_with(cfg: &PgConfig, replication: bool) -> Result<Self> {
         let (socket, tls): (Box<dyn SocketStream>, bool) = if cfg.host.starts_with('/') {
             let path = format!("{}/.s.PGSQL.{}", cfg.host.trim_end_matches('/'), cfg.port);
@@ -145,7 +141,6 @@ impl ReplicationConn {
             socket,
             rx: BytesMut::with_capacity(64 * 1024),
             tx: BytesMut::with_capacity(8 * 1024),
-            server_version_num: 0,
             server_params: Vec::new(),
             tls,
         };
@@ -171,8 +166,11 @@ impl ReplicationConn {
         let ver = conn
             .server_param("server_version")
             .ok_or_else(|| anyhow!("server did not send server_version"))?;
-        conn.server_version_num = parse_server_version(ver)
+        let version = parse_server_version(ver)
             .ok_or_else(|| anyhow!("cannot parse server_version: {ver}"))?;
+        if version < 150000 {
+            bail!("PostgreSQL 15 or newer is required (server reports {ver})");
+        }
         Ok(conn)
     }
 
@@ -197,9 +195,8 @@ impl ReplicationConn {
         self.flush().await
     }
 
-    /// Run a simple query, collecting every `DataRow` as text columns. For the
-    /// small metadata queries wal-receive issues (`wal_segment_size`, slot
-    /// info) over a non-replication connection. NULL columns map to `None`
+    /// Run a simple query, collecting every `DataRow` as text columns.
+    /// NULL columns map to `None`
     pub async fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
         self.send_query(sql).await?;
         let mut rows = Vec::new();
@@ -247,7 +244,8 @@ impl ReplicationConn {
     /// (`duplicate_object`, 42710) is treated as success so a restart after a
     /// crash between the existence check and creation is idempotent
     pub async fn create_physical_replication_slot(&mut self, name: &str) -> Result<()> {
-        self.send_query(&format!("CREATE_REPLICATION_SLOT {name} PHYSICAL"))
+        let ident = postgres_protocol::escape::escape_identifier(name);
+        self.send_query(&format!("CREATE_REPLICATION_SLOT {ident} PHYSICAL"))
             .await?;
         loop {
             match self.recv_message().await? {
@@ -376,8 +374,11 @@ impl ReplicationConn {
         Ok(())
     }
 
+    /// `server_version_num` form, eg 160003
     pub fn server_pg_version(&self) -> i32 {
-        self.server_version_num
+        self.server_param("server_version")
+            .and_then(parse_server_version)
+            .unwrap_or_default()
     }
 
     /// Cancel-safe: `tx` keeps only what the socket has not taken, so a
@@ -555,17 +556,11 @@ pub fn message_kind(m: &Message) -> &'static str {
 }
 
 fn parse_server_version(s: &str) -> Option<i32> {
-    // accept "16.3", "17beta1", "9.6.24"
+    // accept "16.3", "17beta1"
     let mut parts = s.split(|c: char| !c.is_ascii_digit());
     let major: i32 = parts.next()?.parse().ok()?;
-    if major >= 10 {
-        let minor: i32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-        Some(major * 10000 + minor)
-    } else {
-        let minor: i32 = parts.next()?.parse().ok()?;
-        let patch: i32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-        Some(major * 10000 + minor * 100 + patch)
-    }
+    let minor: i32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    major.checked_mul(10000)?.checked_add(minor)
 }
 
 #[cfg(test)]
@@ -637,7 +632,6 @@ mod tests {
         assert_eq!(parse_server_version("16.3"), Some(160003));
         assert_eq!(parse_server_version("18"), Some(180000));
         assert_eq!(parse_server_version("17beta1"), Some(170000));
-        assert_eq!(parse_server_version("9.6.24"), Some(90624));
     }
 
     #[test]
@@ -788,7 +782,7 @@ mod tests {
             assert_eq!(*body.last().unwrap(), 0, "password is NUL-terminated");
             server.write_all(&auth_ok()).await.unwrap();
         });
-        let mut conn = ReplicationConn::from_test_socket(client, 160003);
+        let mut conn = ReplicationConn::from_test_socket(client);
         conn.do_auth(&test_cfg(Some("hunter2")))
             .await
             .expect("auth");
@@ -803,7 +797,7 @@ mod tests {
         let peer = tokio::spawn(async move {
             server.write_all(&auth_msg(3, &[])).await.unwrap();
         });
-        let mut conn = ReplicationConn::from_test_socket(client, 160003);
+        let mut conn = ReplicationConn::from_test_socket(client);
         let err = conn.do_auth(&test_cfg(None)).await.unwrap_err();
         assert!(format!("{err:#}").contains("password"), "{err:#}");
         peer.await.unwrap();
@@ -815,7 +809,7 @@ mod tests {
         let peer = tokio::spawn(async move {
             server.write_all(&auth_msg(5, &[1, 2, 3, 4])).await.unwrap(); // AuthenticationMD5Password
         });
-        let mut conn = ReplicationConn::from_test_socket(client, 160003);
+        let mut conn = ReplicationConn::from_test_socket(client);
         let err = conn.do_auth(&test_cfg(Some("pw"))).await.unwrap_err();
         assert!(format!("{err:#}").contains("MD5"), "{err:#}");
         peer.await.unwrap();
@@ -830,7 +824,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let mut conn = ReplicationConn::from_test_socket(client, 160003);
+        let mut conn = ReplicationConn::from_test_socket(client);
         let err = conn.do_auth(&test_cfg(Some("pw"))).await.unwrap_err();
         assert!(format!("{err:#}").contains("SCRAM-SHA-256"), "{err:#}");
         peer.await.unwrap();
@@ -845,7 +839,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let mut conn = ReplicationConn::from_test_socket(client, 160003);
+        let mut conn = ReplicationConn::from_test_socket(client);
         let err = conn.do_auth(&test_cfg(None)).await.unwrap_err();
         assert!(format!("{err:#}").contains("PGPASSWORD"), "{err:#}");
         peer.await.unwrap();
@@ -855,7 +849,7 @@ mod tests {
     async fn scram_sha256_full_handshake_succeeds() {
         let (client, server) = connected_pair().await;
         let peer = tokio::spawn(scram_backend(server, "s3cr3t".to_string()));
-        let mut conn = ReplicationConn::from_test_socket(client, 160003);
+        let mut conn = ReplicationConn::from_test_socket(client);
         conn.do_auth(&test_cfg(Some("s3cr3t")))
             .await
             .expect("SCRAM auth");
@@ -868,7 +862,7 @@ mod tests {
         // Backend salts/signs against "right"; client offers "wrong" — the
         // client's own ServerSignature check (scram.finish) must reject.
         let peer = tokio::spawn(scram_backend(server, "right".to_string()));
-        let mut conn = ReplicationConn::from_test_socket(client, 160003);
+        let mut conn = ReplicationConn::from_test_socket(client);
         conn.do_auth(&test_cfg(Some("wrong")))
             .await
             .expect_err("wrong password must fail the server-signature check");
@@ -885,7 +879,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let mut conn = ReplicationConn::from_test_socket(client, 160003);
+        let mut conn = ReplicationConn::from_test_socket(client);
         conn.expect_copy_both_open()
             .await
             .expect("CopyOutResponse accepted");
@@ -902,7 +896,7 @@ mod tests {
             msg.extend_from_slice(&body);
             server.write_all(&msg).await.unwrap();
         });
-        let mut conn = ReplicationConn::from_test_socket(client, 160003);
+        let mut conn = ReplicationConn::from_test_socket(client);
         let err = conn.expect_copy_both_open().await.unwrap_err();
         assert!(format!("{err:#}").contains("no slot"), "{err:#}");
         peer.await.unwrap();
@@ -979,7 +973,6 @@ mod tests {
             }),
             rx: BytesMut::new(),
             tx: BytesMut::new(),
-            server_version_num: 160003,
             server_params: Vec::new(),
             tls: false,
         };

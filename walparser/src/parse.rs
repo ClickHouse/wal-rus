@@ -16,7 +16,7 @@ use super::all_zero;
 use super::types::{
     BKP_IMAGE_HAS_HOLE, BLOCK_SIZE, BlockLocation, RM_NEXT_FREE_ID, RelFileNode, RmId,
     WAL_PAGE_SIZE, X_LOG_RECORD_ALIGNMENT, X_LOG_RECORD_HEADER_SIZE, X_LOG_SWITCH,
-    XLR_BLOCK_ID_DATA_LONG, XLR_BLOCK_ID_DATA_SHORT, XLR_BLOCK_ID_ORIGIN,
+    XLP_PAGE_MAGIC_PG15, XLR_BLOCK_ID_DATA_LONG, XLR_BLOCK_ID_DATA_SHORT, XLR_BLOCK_ID_ORIGIN,
     XLR_BLOCK_ID_TOPLEVEL_XID, XLR_INFO_MASK, XLR_MAX_BLOCK_ID, XLogPageHeader, XLogRecord,
     XLogRecordBlock, XLogRecordBlockHeader, XLogRecordBlockImageHeader, XLogRecordHeader,
 };
@@ -39,6 +39,8 @@ pub enum ParseError {
     ZeroPageHeader,
     #[error("page header has invalid flags/RemainingDataLen")]
     InvalidPageHeader,
+    #[error("WAL page magic {0:#06x} predates PostgreSQL 15 or is invalid")]
+    UnsupportedPageMagic(u16),
     #[error("page is partial (last non-zero page of .partial file)")]
     PartialPage,
     #[error("whole page is zero bytes")]
@@ -199,7 +201,6 @@ fn read_rel_file_node(c: &mut HdrCursor<'_>) -> Result<RelFileNode, ParseError> 
 
 fn read_block_image_header(
     c: &mut HdrCursor<'_>,
-    page_magic: u16,
 ) -> Result<XLogRecordBlockImageHeader, ParseError> {
     let image_length = c.read_u16("imageLength")?;
     let hole_offset = c.read_u16("imageHoleOffset")?;
@@ -210,20 +211,20 @@ fn read_block_image_header(
         hole_length: 0,
         info,
     };
-    if h.is_compressed(page_magic) {
+    if h.is_compressed() {
         if h.has_hole() {
             h.hole_length = c.read_u16("imageHoleLength")?;
         }
     } else {
         h.hole_length = BLOCK_SIZE.saturating_sub(h.image_length);
     }
-    check_image_header(&h, page_magic)?;
+    check_image_header(&h)?;
     Ok(h)
 }
 
-fn check_image_header(h: &XLogRecordBlockImageHeader, page_magic: u16) -> Result<(), ParseError> {
+fn check_image_header(h: &XLogRecordBlockImageHeader) -> Result<(), ParseError> {
     let has_hole = h.info & BKP_IMAGE_HAS_HOLE != 0;
-    let compressed = h.is_compressed(page_magic);
+    let compressed = h.is_compressed();
     if has_hole && (h.hole_offset == 0 || h.hole_length == 0 || h.image_length == BLOCK_SIZE) {
         return Err(ParseError::InconsistentImageHole);
     }
@@ -266,7 +267,6 @@ fn read_block_header(
     block_id: u8,
     max_block_id: &mut i32,
     c: &mut HdrCursor<'_>,
-    page_magic: u16,
 ) -> Result<XLogRecordBlockHeader, ParseError> {
     if block_id > XLR_MAX_BLOCK_ID {
         return Err(ParseError::BadBlockId(block_id));
@@ -292,7 +292,7 @@ fn read_block_header(
     c.shrink(h.data_length as usize)?;
 
     if h.has_image() {
-        h.image_header = read_block_image_header(c, page_magic)?;
+        h.image_header = read_block_image_header(c)?;
         c.shrink(h.image_header.image_length as usize)?;
     }
     let loc = read_block_location(h.has_same_rel(), *last_rel, c)?;
@@ -306,7 +306,6 @@ fn read_block_header(
 fn read_block_header_part<'a>(
     record: &mut XLogRecord<'a>,
     buf: &mut &'a [u8],
-    page_magic: u16,
 ) -> Result<(), ParseError> {
     let total = record.header.total_record_length as usize;
     if total < X_LOG_RECORD_HEADER_SIZE {
@@ -342,8 +341,7 @@ fn read_block_header_part<'a>(
                 record.toplevel_xid = xid;
             }
             id => {
-                let h =
-                    read_block_header(&mut last_rel, id, &mut max_block_id, &mut c, page_magic)?;
+                let h = read_block_header(&mut last_rel, id, &mut max_block_id, &mut c)?;
                 record.blocks.push(XLogRecordBlock {
                     header: h,
                     image: alloc::borrow::Cow::Borrowed(&[]),
@@ -382,13 +380,12 @@ fn read_xlog_record_main_data<'a>(len: u32, buf: &mut &'a [u8]) -> Result<&'a [u
 pub(crate) fn read_xlog_record_body<'a>(
     header: XLogRecordHeader,
     buf: &mut &'a [u8],
-    page_magic: u16,
 ) -> Result<XLogRecord<'a>, ParseError> {
     let mut record = XLogRecord {
         header,
         ..Default::default()
     };
-    read_block_header_part(&mut record, buf, page_magic)?;
+    read_block_header_part(&mut record, buf)?;
     read_block_data_and_images(&mut record, buf)?;
     let main_data = read_xlog_record_main_data(record.main_data_len, buf)?;
     record.main_data = alloc::borrow::Cow::Borrowed(main_data);
@@ -396,18 +393,16 @@ pub(crate) fn read_xlog_record_body<'a>(
 }
 
 /// Parse a complete record body from raw bytes (caller already concatenated
-/// the header + body across any page boundaries). `page_magic` is the
-/// `XLogPageHeader.magic` of the page that *started* this record — controls
-/// FPI flag interpretation (PG 15 reshuffled bimg_info bits).
+/// the header + body across any page boundaries). Requires PostgreSQL 15+ WAL.
 ///
 /// The returned record borrows zero-copy from `data` for the block
 /// images / block data / main_data payloads — call
 /// [`XLogRecord::into_owned`] to bump to `'static` if the record must
 /// outlive `data`.
-pub fn parse_record_from_bytes(data: &[u8], page_magic: u16) -> Result<XLogRecord<'_>, ParseError> {
+pub fn parse_record_from_bytes(data: &[u8]) -> Result<XLogRecord<'_>, ParseError> {
     let mut buf = data;
     let h = read_xlog_record_header(&mut buf)?;
-    read_xlog_record_body(h, &mut buf, page_magic)
+    read_xlog_record_body(h, &mut buf)
 }
 
 /// Walk a record's header area emitting `BlockLocation`s via `f`, without
@@ -417,7 +412,6 @@ pub fn parse_record_from_bytes(data: &[u8], page_magic: u16) -> Result<XLogRecor
 /// (delta-map build) where only locations are needed
 pub fn for_each_block_location_in_record<F: FnMut(BlockLocation)>(
     record_data: &[u8],
-    page_magic: u16,
     mut f: F,
 ) -> Result<(), ParseError> {
     let mut buf = record_data;
@@ -454,8 +448,7 @@ pub fn for_each_block_location_in_record<F: FnMut(BlockLocation)>(
                 let _ = c.read_u32("toplevelXid")?;
             }
             id => {
-                let h =
-                    read_block_header(&mut last_rel, id, &mut max_block_id, &mut c, page_magic)?;
+                let h = read_block_header(&mut last_rel, id, &mut max_block_id, &mut c)?;
                 f(h.location);
             }
         }
@@ -480,6 +473,9 @@ pub(crate) fn read_xlog_page_header(buf: &mut &[u8]) -> Result<XLogPageHeader, P
     };
     if h.is_zero() {
         return Err(ParseError::ZeroPageHeader);
+    }
+    if magic < XLP_PAGE_MAGIC_PG15 {
+        return Err(ParseError::UnsupportedPageMagic(magic));
     }
     if !h.is_valid() {
         return Err(ParseError::InvalidPageHeader);
@@ -721,7 +717,7 @@ mod tests {
         });
         bytes.extend_from_slice(&body);
 
-        let r = parse_record_from_bytes(&bytes, crate::types::XLP_PAGE_MAGIC_PG14).unwrap();
+        let r = parse_record_from_bytes(&bytes).unwrap();
         assert_eq!(r.blocks.len(), 1);
         let b = &r.blocks[0];
         assert_eq!(b.header.location.rel.spc_node, 100);
@@ -733,17 +729,10 @@ mod tests {
         assert_eq!(r.main_data_len, main_data.len() as u32);
     }
 
-    /// Regression: PG ≥ 15 sets bimg_info bit 0x02 (APPLY) on every FPI.
-    /// Pre-fix walrus treated 0x02 as IS_COMPRESSED → the strict
-    /// check_image_header path rejected `compressed && image_length ==
-    /// BLOCK_SIZE`. Encode a FPI with info=APPLY only, image_length =
-    /// BLOCK_SIZE, no hole. With PG-15+ magic the record must parse;
-    /// with PG-14 magic the same bytes must fail
     #[test]
-    fn fpi_apply_bit_parses_on_pg15_rejects_on_pg14() {
+    fn fpi_apply_bit_is_not_compression() {
         use crate::types::{
-            _BKP_IMAGE_APPLY_PG15, BKP_BLOCK_HAS_IMAGE, BLOCK_SIZE, RmId, X_LOG_RECORD_HEADER_SIZE,
-            XLP_PAGE_MAGIC_PG14, XLP_PAGE_MAGIC_PG15,
+            _BKP_IMAGE_APPLY, BKP_BLOCK_HAS_IMAGE, BLOCK_SIZE, RmId, X_LOG_RECORD_HEADER_SIZE,
         };
 
         let image = vec![0xABu8; BLOCK_SIZE as usize];
@@ -756,7 +745,7 @@ mod tests {
         // image header: length=BLOCK_SIZE, hole_offset=0, info=APPLY only
         body.extend_from_slice(&(BLOCK_SIZE).to_le_bytes());
         body.extend_from_slice(&0u16.to_le_bytes());
-        body.push(_BKP_IMAGE_APPLY_PG15);
+        body.push(_BKP_IMAGE_APPLY);
         // rel(12) + block_no(4)
         body.extend_from_slice(&100u32.to_le_bytes());
         body.extend_from_slice(&200u32.to_le_bytes());
@@ -773,93 +762,16 @@ mod tests {
         });
         bytes.extend_from_slice(&body);
 
-        let pg15 = parse_record_from_bytes(&bytes, XLP_PAGE_MAGIC_PG15).expect("pg15+ accepts");
-        assert_eq!(pg15.blocks.len(), 1);
-        assert_eq!(pg15.blocks[0].image.len(), BLOCK_SIZE as usize);
-        assert!(
-            !pg15.blocks[0]
-                .header
-                .image_header
-                .is_compressed(XLP_PAGE_MAGIC_PG15)
-        );
-
-        let err = parse_record_from_bytes(&bytes, XLP_PAGE_MAGIC_PG14).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ParseError::InconsistentImageLength {
-                    compressed: true,
-                    ..
-                }
-            ),
-            "want InconsistentImageLength(compressed=true), got {err:?}"
-        );
+        let record = parse_record_from_bytes(&bytes).unwrap();
+        assert_eq!(record.blocks.len(), 1);
+        assert_eq!(record.blocks[0].image.len(), BLOCK_SIZE as usize);
+        assert!(!record.blocks[0].header.image_header.is_compressed());
     }
 
-    /// PG 14-style FPI: IS_COMPRESSED bit set (0x02), image shorter than
-    /// BLOCK_SIZE → must parse cleanly under PG-14 magic. Same record
-    /// under PG-15+ magic must reject (0x02 means APPLY, "uncompressed",
-    /// and `image_length != BLOCK_SIZE && !has_hole` is inconsistent)
     #[test]
-    fn fpi_pg14_compressed_bit_parses_on_pg14_rejects_on_pg15() {
-        use crate::types::{
-            BKP_BLOCK_HAS_IMAGE, BKP_IMAGE_IS_COMPRESSED_PG14, RmId, X_LOG_RECORD_HEADER_SIZE,
-            XLP_PAGE_MAGIC_PG14, XLP_PAGE_MAGIC_PG15,
-        };
-
-        let compressed = vec![0xCDu8; 2048];
-
-        let mut body: Vec<u8> = Vec::new();
-        body.push(0);
-        body.push(BKP_BLOCK_HAS_IMAGE);
-        body.extend_from_slice(&0u16.to_le_bytes());
-        // image header: length=2048, hole_offset=0, info=IS_COMPRESSED
-        body.extend_from_slice(&(compressed.len() as u16).to_le_bytes());
-        body.extend_from_slice(&0u16.to_le_bytes());
-        body.push(BKP_IMAGE_IS_COMPRESSED_PG14);
-        body.extend_from_slice(&100u32.to_le_bytes());
-        body.extend_from_slice(&200u32.to_le_bytes());
-        body.extend_from_slice(&300u32.to_le_bytes());
-        body.extend_from_slice(&7u32.to_le_bytes());
-        body.extend_from_slice(&compressed);
-
-        let total = X_LOG_RECORD_HEADER_SIZE + body.len();
-        let mut bytes = encode_record_header(&XLogRecordHeader {
-            total_record_length: total as u32,
-            resource_manager_id: RmId::Heap as u8,
-            ..Default::default()
-        });
-        bytes.extend_from_slice(&body);
-
-        let pg14 = parse_record_from_bytes(&bytes, XLP_PAGE_MAGIC_PG14).expect("pg14 accepts");
-        assert_eq!(pg14.blocks[0].image.len(), compressed.len());
-        assert!(
-            pg14.blocks[0]
-                .header
-                .image_header
-                .is_compressed(XLP_PAGE_MAGIC_PG14)
-        );
-
-        // PG15 reading PG14-compressed bytes: 0x02 means APPLY (uncompressed),
-        // so parser computes hole_length = BLOCK_SIZE - image_length on the
-        // !compressed branch, then check_image_header rejects because
-        // !has_hole but hole_length != 0
-        let err = parse_record_from_bytes(&bytes, XLP_PAGE_MAGIC_PG15).unwrap_err();
-        assert!(
-            matches!(err, ParseError::InconsistentImageHole),
-            "want InconsistentImageHole, got {err:?}"
-        );
-    }
-
-    /// PG 15+ pglz-compressed FPI (info=COMPRESS_PGLZ, bit 0x04). Must
-    /// parse under PG-15+ magic; under PG-14 magic the bit 0x04 was
-    /// "APPLY" (advisory, no compression) so the parser would expect a
-    /// full-BLOCK image, mismatching the 2048-byte payload
-    #[test]
-    fn fpi_pg15_pglz_parses_on_pg15() {
+    fn parses_pglz_full_page_image() {
         use crate::types::{
             BKP_BLOCK_HAS_IMAGE, BKP_IMAGE_COMPRESS_PGLZ, RmId, X_LOG_RECORD_HEADER_SIZE,
-            XLP_PAGE_MAGIC_PG15,
         };
 
         let compressed = vec![0xEFu8; 2048];
@@ -884,13 +796,18 @@ mod tests {
         });
         bytes.extend_from_slice(&body);
 
-        let r = parse_record_from_bytes(&bytes, XLP_PAGE_MAGIC_PG15).expect("pg15 accepts pglz");
-        assert!(
-            r.blocks[0]
-                .header
-                .image_header
-                .is_compressed(XLP_PAGE_MAGIC_PG15)
-        );
+        let r = parse_record_from_bytes(&bytes).unwrap();
+        assert!(r.blocks[0].header.image_header.is_compressed());
         assert_eq!(r.blocks[0].image.len(), compressed.len());
+    }
+
+    #[test]
+    fn rejects_pre_pg15_page_magic() {
+        let mut page = [0; 20];
+        page[..2].copy_from_slice(&0xD10Du16.to_le_bytes());
+        assert!(matches!(
+            read_xlog_page_header(&mut page.as_slice()),
+            Err(ParseError::UnsupportedPageMagic(0xD10D))
+        ));
     }
 }

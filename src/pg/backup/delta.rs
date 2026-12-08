@@ -856,7 +856,7 @@ async fn parse_segments_parallel(
         let mut data = Vec::with_capacity(head.trailing_head.len() + tail.leading_tail.len());
         data.extend_from_slice(&head.trailing_head);
         data.extend_from_slice(&tail.leading_tail);
-        match parse_record_from_bytes(&data, head.page_magic) {
+        match parse_record_from_bytes(&data) {
             Ok(rec) => delta.add_locations(extract_block_locations(std::slice::from_ref(&rec))),
             Err(e) => {
                 let name = seg_name_from_global(ctx.timeline, first_seg + rel as u64, ctx.seg_size)

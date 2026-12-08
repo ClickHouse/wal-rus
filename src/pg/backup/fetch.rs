@@ -324,7 +324,8 @@ async fn unpack_part(
     let decrypted = settings.decrypt(throttled);
     let decoded = compression::decode(method, decrypted);
 
-    let mut reader = Reader::new(decoded);
+    // Servers before PG15 stream tarballs without end marker
+    let mut reader = Reader::new(decoded).allow_missing_end_marker();
     while let Some((entry, body)) = reader.next().await.context("read tar entry")? {
         unpack_entry(entry, body, dst, &incremented)
             .await

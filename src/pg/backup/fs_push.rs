@@ -257,7 +257,7 @@ pub async fn handle(
 
     // pg_backup_start brackets the copy; the session must stay open until stop
     let label = format!("walrus {}", Timestamp::now().basic());
-    let start_lsn = backup_start(&mut conn, pg_version, &label, args.fast_checkpoint).await?;
+    let start_lsn = backup_start(&mut conn, &label, args.fast_checkpoint).await?;
     tracing::info!(
         target = "backup_push",
         "pg_backup_start: lsn={} timeline={}",
@@ -381,7 +381,7 @@ pub async fn handle(
     }
 
     // pg_backup_stop: end LSN + non-exclusive backup_label / tablespace_map
-    let (end_lsn, labelfile, spcmapfile) = backup_stop(&mut conn, pg_version).await?;
+    let (end_lsn, labelfile, spcmapfile) = backup_stop(&mut conn).await?;
     tracing::info!(
         target = "backup_push",
         "pg_backup_stop at {}",
@@ -962,35 +962,18 @@ fn mtime_secs(meta: &std::fs::Metadata) -> i64 {
 
 // ─── pg_backup_start / pg_backup_stop ───────────────────────────────────────
 
-async fn backup_start(
-    conn: &mut ReplicationConn,
-    pg_version: i32,
-    label: &str,
-    fast: bool,
-) -> Result<u64> {
-    // Non-exclusive backup (session-scoped). PG15+ renamed the functions
-    let sql = if pg_version >= 150000 {
-        format!("SELECT pg_backup_start('{}', {fast})", sql_lit(label))
-    } else {
-        format!(
-            "SELECT pg_start_backup('{}', {fast}, false)",
-            sql_lit(label)
-        )
-    };
+async fn backup_start(conn: &mut ReplicationConn, label: &str, fast: bool) -> Result<u64> {
+    let sql = format!("SELECT pg_backup_start('{}', {fast})", sql_lit(label));
     let rows = conn.query_rows(&sql).await.context("pg_backup_start")?;
     let lsn = first_col(&rows).ok_or_else(|| anyhow!("pg_backup_start returned no LSN"))?;
     parse_pg_lsn(&lsn).context("parse start LSN")
 }
 
 /// Returns (end_lsn, backup_label, tablespace_map)
-async fn backup_stop(conn: &mut ReplicationConn, pg_version: i32) -> Result<(u64, String, String)> {
+async fn backup_stop(conn: &mut ReplicationConn) -> Result<(u64, String, String)> {
     // wait_for_archive=false: walrus ships WAL separately, and waiting can hang
     // when no archiver is running
-    let sql = if pg_version >= 150000 {
-        "SELECT lsn::text, labelfile, spcmapfile FROM pg_backup_stop(false)"
-    } else {
-        "SELECT lsn::text, labelfile, spcmapfile FROM pg_stop_backup(false, false)"
-    };
+    let sql = "SELECT lsn::text, labelfile, spcmapfile FROM pg_backup_stop(false)";
     let rows = conn.query_rows(sql).await.context("pg_backup_stop")?;
     let row = rows
         .first()
