@@ -8,7 +8,7 @@
 //! metadata) so backup-fetch is identical
 //!
 //! Concurrency is the throughput win over the single-stream BASE_BACKUP path:
-//! `WALG_UPLOAD_CONCURRENCY` parts pack + compress + upload simultaneously, so
+//! `WALG_UPLOAD_DISK_CONCURRENCY` parts pack + compress + upload simultaneously, so
 //! several S3 connections and CPU cores run at once instead of one
 
 use std::collections::HashMap;
@@ -54,7 +54,7 @@ const TAR_PG_CONTROL_ENTRY: &str = "/global/pg_control";
 /// buffer, and every tokio::fs::File read is a blocking-pool dispatch; reading a
 /// multi-GB relation in 8 KB units floods the pool and bounds single-stream
 /// throughput. A BufReader turns ~CAP/8KB dispatches into one. 256 KB is the knee
-/// (matches CHUNK_BYTES); peak resident is CAP × upload_concurrency (one open
+/// (matches CHUNK_BYTES); peak resident is CAP × upload_disk_concurrency (one open
 /// file per packer)
 const FILE_READ_BUF: usize = 256 * 1024;
 
@@ -295,11 +295,10 @@ pub async fn handle(
         args.tar_size_threshold
     };
 
-    let n_workers = settings.upload_concurrency.max(1);
+    let n_workers = settings.upload_disk_concurrency.max(1);
     tracing::info!(
         target = "backup_push",
-        "packing with upload_concurrency={}",
-        settings.upload_concurrency,
+        "packing with upload_disk_concurrency={n_workers}"
     );
 
     // Stream the walk into a bounded batch channel instead of materializing every

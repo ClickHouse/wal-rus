@@ -2,9 +2,9 @@
 # Install PG18, build deps, Go, and Rust
 set -euo pipefail
 
-GO_VERSION="${GO_VERSION:-1.26.2}"
-RUST_VERSION="${RUST_VERSION:-1.89.0}"
-GO_TARBALL="go${GO_VERSION}.linux-amd64.tar.gz"
+GO_VERSION="${GO_VERSION:-1.27.5}"
+RUST_VERSION="${RUST_VERSION:-stable}"
+GO_TARBALL="go${GO_VERSION}.linux-$(dpkg --print-architecture).tar.gz"
 GO_URL="https://go.dev/dl/${GO_TARBALL}"
 # User owning cargo toolchain
 BUILD_USER="${BUILD_USER:-${SUDO_USER:-ubuntu}}"
@@ -49,7 +49,7 @@ systemctl enable --now sysstat 2>/dev/null || true
 echo "=== Installing AWS CLI v2 (the apt 'awscli' package is gone on noble) ==="
 if ! command -v aws >/dev/null 2>&1; then
   tmp="$(mktemp -d)"
-  curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "${tmp}/awscliv2.zip"
+  curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o "${tmp}/awscliv2.zip"
   unzip -q "${tmp}/awscliv2.zip" -d "${tmp}"
   "${tmp}/aws/install" --update
   rm -rf "${tmp}"

@@ -24,6 +24,8 @@ pub struct Settings {
     pub compression: compression::Method,
     pub compression_level: i32,
     pub upload_concurrency: usize,
+    /// `WALG_UPLOAD_DISK_CONCURRENCY`: tar packers for filesystem backup-push
+    pub upload_disk_concurrency: usize,
     /// `WALG_UPLOAD_QUEUE`: buffer between part producer & uploader workers.
     /// Caps how many parts may sit fully-finalized waiting for an uploader
     pub upload_queue: usize,
@@ -96,6 +98,7 @@ impl Default for Settings {
             compression: compression::Method::default(),
             compression_level: 3,
             upload_concurrency: 1,
+            upload_disk_concurrency: 1,
             upload_queue: 1,
             download_concurrency: 1,
             prevent_wal_overwrite: false,
@@ -130,6 +133,7 @@ impl Settings {
         };
         let compression_level = vars.int("WALG_COMPRESSION_LEVEL", 1)? as i32;
         let upload_concurrency = upload_concurrency(vars)?;
+        let upload_disk_concurrency = upload_disk_concurrency(vars)?;
         let upload_queue = vars.int("WALG_UPLOAD_QUEUE", 2)?.max(1) as usize;
         let download_concurrency = download_concurrency(vars)?;
         let prevent_wal_overwrite = vars.bool("WALG_PREVENT_WAL_OVERWRITE", false)?;
@@ -148,6 +152,7 @@ impl Settings {
             compression,
             compression_level,
             upload_concurrency,
+            upload_disk_concurrency,
             upload_queue,
             download_concurrency,
             prevent_wal_overwrite,
@@ -499,6 +504,14 @@ fn parse_uri_prefix(uri: &str, scheme: &str) -> Result<(String, String)> {
 /// worker threads for backup-push
 pub fn upload_concurrency(vars: &Vars) -> Result<usize> {
     Ok(vars.int("WALG_UPLOAD_CONCURRENCY", 4)?.max(1) as usize)
+}
+
+/// `WALG_UPLOAD_DISK_CONCURRENCY`, else `WALG_UPLOAD_CONCURRENCY`. wal-g splits
+/// tar packers from per-object multipart concurrency, so configs tuned for it
+/// may set few uploads per object with many packers
+pub fn upload_disk_concurrency(vars: &Vars) -> Result<usize> {
+    let fallback = upload_concurrency(vars)? as i64;
+    Ok(vars.int("WALG_UPLOAD_DISK_CONCURRENCY", fallback)?.max(1) as usize)
 }
 
 /// `WALG_DOWNLOAD_CONCURRENCY`; read before runtime construction to cap

@@ -39,7 +39,8 @@ impl From<IncrementFormatArg> for backup::increment::Format {
 #[command(name = "walrus", version, about = "Rust port of wal-g for PostgreSQL")]
 pub struct Cli {
     /// Tokio worker threads; 1 = single-threaded runtime. Defaults per
-    /// command: backup-push min(cores, WALG_UPLOAD_CONCURRENCY),
+    /// command: backup-push min(cores, max(WALG_UPLOAD_CONCURRENCY,
+    /// WALG_UPLOAD_DISK_CONCURRENCY)),
     /// backup-fetch/wal-prefetch/wal-restore min(cores,
     /// WALG_DOWNLOAD_CONCURRENCY), 1 elsewhere. Falls back to WALG_THREADS
     #[arg(long, global = true)]
@@ -452,7 +453,10 @@ impl Cli {
         let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
         Ok(match self.cmd {
             #[cfg(feature = "backup")]
-            Cmd::BackupPush { .. } => cores.min(crate::config::upload_concurrency(vars)?),
+            Cmd::BackupPush { .. } => cores.min(
+                crate::config::upload_concurrency(vars)?
+                    .max(crate::config::upload_disk_concurrency(vars)?),
+            ),
             #[cfg(feature = "backup")]
             Cmd::BackupFetch { .. } => cores.min(crate::config::download_concurrency(vars)?),
             Cmd::WalPrefetch { .. } | Cmd::WalRestore { .. } => {

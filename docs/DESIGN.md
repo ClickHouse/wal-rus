@@ -128,8 +128,9 @@ thread.
 With a positional `PGDATA`, `backup-push` reads the local data directory
 instead of BASE_BACKUP: it brackets the copy with `pg_backup_start` /
 `pg_backup_stop`, walks `$PGDATA` plus tablespace symlink targets, and
-runs `WALG_UPLOAD_CONCURRENCY` pack workers each streaming one
-size-bounded tar part. This is the throughput path for local full and
+runs `WALG_UPLOAD_DISK_CONCURRENCY` (default `WALG_UPLOAD_CONCURRENCY`)
+pack workers each streaming one size-bounded tar part. This is the
+throughput path for local full and
 delta backups; the replication path remains a single source stream
 bounded by the BASE_BACKUP protocol. Without `PGDATA` the push is purely
 network-driven (`data_dir` from `SHOW data_directory`), so a sidecar host
@@ -141,9 +142,10 @@ symlinks that legitimate restores require. `..`-traversal stays blocked.
 Tablespace symlinks are created before extraction so the first entry
 under `pg_tblspc/<oid>/` can't materialize a real directory there.
 
-BASE_BACKUP uploads drain through `BoundedTasks`, filesystem-source
-workers through a `JoinSet`; both bounded by `WALG_UPLOAD_CONCURRENCY`,
-bail paths abort in-flight work instead of detaching it.
+BASE_BACKUP uploads drain through `BoundedTasks` bounded by
+`WALG_UPLOAD_CONCURRENCY`, filesystem-source workers through a `JoinSet`
+bounded by `WALG_UPLOAD_DISK_CONCURRENCY`; bail paths abort in-flight
+work instead of detaching it.
 
 ## Delta backups
 

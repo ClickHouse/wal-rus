@@ -39,8 +39,9 @@ const PART_SIZE: usize = 8 * 1024 * 1024;
 /// per-backend permit pool. Shared so a single stream and an N-way fan-out
 /// converge on the same aggregate in-flight budget: deep enough to hide per-part
 /// network RTT behind compression, bounded so resident part buffers stay at
-/// MAX_INFLIGHT_PARTS × PART_SIZE regardless of stream count
-const MAX_INFLIGHT_PARTS: usize = 8;
+/// MAX_INFLIGHT_PARTS × PART_SIZE regardless of stream count. One S3 PUT
+/// stream runs ~70 MB/s, so 32 parts are needed to fill a 15 Gbps NIC
+const MAX_INFLIGHT_PARTS: usize = 32;
 
 /// Path component encoding per SigV4 spec
 /// Same set as URL path-segment, but '/' kept literal
