@@ -158,8 +158,8 @@ pub async fn maybe_upgrade(
 }
 
 pub fn build_client_config(sslmode: SslMode, tls: &TlsParams) -> Result<ClientConfig> {
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
-    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| anyhow!("rustls protocol versions: {e}"))?;
 
@@ -184,7 +184,7 @@ pub fn build_client_config(sslmode: SslMode, tls: &TlsParams) -> Result<ClientCo
                 builder.with_root_certificates(roots)
             } else {
                 // verify-ca: full path validation, only the hostname check is suppressed
-                let inner = WebPkiServerVerifier::builder(Arc::new(roots))
+                let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
                     .build()
                     .map_err(|e| anyhow!("build verify-ca verifier: {e}"))?;
                 builder
@@ -412,12 +412,10 @@ mod tests {
     /// and only suppress the hostname mismatch.
     #[test]
     fn verify_ca_rejects_bogus_cert() {
-        // Run only after the aws-lc-rs provider is installed by build_client_config above
-        let _ = build_client_config(SslMode::VerifyCa, &TlsParams::default()).unwrap();
-
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let inner = WebPkiServerVerifier::builder(Arc::new(roots))
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
             .unwrap();
         let v = SkipHostnameVerifier { inner };
@@ -634,7 +632,8 @@ HsRAMqj+AEAJ4N1uK9G/PW0ZGo+hRANCAASobCN8ilLXpwq1CNm8ONYZh1SgKKOR\n\
     fn skip_hostname_verifier_delegates_schemes() {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let inner = WebPkiServerVerifier::builder(Arc::new(roots))
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
             .unwrap();
         let v = SkipHostnameVerifier { inner };

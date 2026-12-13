@@ -93,6 +93,9 @@ pub struct ReplicationConn {
     tx: BytesMut,
     pub server_params: Vec<(String, String)>,
     pub tls: bool,
+    /// Queries sent whose `ReadyForQuery` is unread, nonzero after caller
+    /// drops a query future or bails on `ErrorResponse`
+    unread_queries: u32,
 }
 
 impl ReplicationConn {
@@ -104,6 +107,7 @@ impl ReplicationConn {
             tx: BytesMut::with_capacity(8 * 1024),
             server_params: vec![("server_version".into(), "16.3".into())],
             tls: false,
+            unread_queries: 0,
         }
     }
 
@@ -143,6 +147,7 @@ impl ReplicationConn {
             tx: BytesMut::with_capacity(8 * 1024),
             server_params: Vec::new(),
             tls,
+            unread_queries: 0,
         };
 
         let params: [(&str, &str); _] = [
@@ -181,8 +186,26 @@ impl ReplicationConn {
             .map(|(_, v)| &v[..])
     }
 
+    /// Finishes sending and skips replies of earlier queries so they aren't
+    /// read as this query's, making query helpers cancel safe outside copy mode
     pub async fn send_query(&mut self, q: &str) -> Result<()> {
-        frontend::query(q, &mut self.tx)?;
+        self.flush().await?;
+        while self.unread_queries > 0 {
+            match self.recv_message().await? {
+                Message::CopyOutResponse(_)
+                | Message::CopyInResponse(_)
+                | Message::CopyData(_)
+                | Message::CopyDone => bail!("query abandoned in copy mode, reconnect"),
+                _ => {}
+            }
+        }
+        let base = self.tx.len();
+        if let Err(e) = frontend::query(q, &mut self.tx) {
+            // drop partial frame
+            self.tx.truncate(base);
+            return Err(e.into());
+        }
+        self.unread_queries += 1;
         self.flush().await
     }
 
@@ -326,6 +349,9 @@ impl ReplicationConn {
                 }
                 if let Message::NoticeResponse(_) = &msg {
                     continue;
+                }
+                if let Message::ReadyForQuery(_) = &msg {
+                    self.unread_queries = self.unread_queries.saturating_sub(1);
                 }
                 return Ok(msg);
             }
@@ -902,6 +928,93 @@ mod tests {
         peer.await.unwrap();
     }
 
+    /// Backend reply to a one-column simple query: optional `DataRow`, then
+    /// `CommandComplete` and `ReadyForQuery`
+    fn query_reply(val: Option<&str>) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(v) = val {
+            out.push(b'D');
+            out.extend_from_slice(&((4 + 2 + 4 + v.len()) as u32).to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&(v.len() as u32).to_be_bytes());
+            out.extend_from_slice(v.as_bytes());
+        }
+        out.extend_from_slice(&[b'C', 0, 0, 0, 13]);
+        out.extend_from_slice(b"SELECT 1\0");
+        out.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+        out
+    }
+
+    async fn expect_query(sock: &mut TcpStream, sql: &str) {
+        let (tag, body) = read_typed(sock).await;
+        assert_eq!(tag, b'Q');
+        assert_eq!(&body[..body.len() - 1], sql.as_bytes());
+    }
+
+    fn rows_of(v: &str) -> Vec<Vec<Option<String>>> {
+        vec![vec![Some(v.into())]]
+    }
+
+    /// A query whose reply went unread (future dropped by a timeout) must not
+    /// have that reply returned for the next query
+    #[tokio::test]
+    async fn abandoned_query_reply_is_skipped() {
+        let (client, mut server) = connected_pair().await;
+        let peer = tokio::spawn(async move {
+            expect_query(&mut server, "SELECT 1").await;
+            server.write_all(&query_reply(Some("1"))).await.unwrap();
+            expect_query(&mut server, "SELECT 2").await;
+            server.write_all(&query_reply(Some("2"))).await.unwrap();
+        });
+        let mut conn = ReplicationConn::from_test_socket(client);
+        conn.send_query("SELECT 1").await.unwrap();
+        assert_eq!(conn.query_rows("SELECT 2").await.unwrap(), rows_of("2"));
+        peer.await.unwrap();
+    }
+
+    /// Query whose flush was dropped midway must be sent before awaiting its
+    /// `ReadyForQuery`
+    #[tokio::test]
+    async fn unflushed_query_is_sent_before_drain() {
+        let (client, mut server) = connected_pair().await;
+        let peer = tokio::spawn(async move {
+            expect_query(&mut server, "SELECT 1").await;
+            server.write_all(&query_reply(Some("1"))).await.unwrap();
+            expect_query(&mut server, "SELECT 2").await;
+            server.write_all(&query_reply(Some("2"))).await.unwrap();
+        });
+        let mut conn = ReplicationConn::from_test_socket(client);
+        frontend::query("SELECT 1", &mut conn.tx).unwrap();
+        conn.unread_queries = 1;
+        assert_eq!(conn.query_rows("SELECT 2").await.unwrap(), rows_of("2"));
+        peer.await.unwrap();
+    }
+
+    /// `ErrorResponse` is followed by `ReadyForQuery`, which must not end the
+    /// next query before its rows arrive
+    #[tokio::test]
+    async fn failed_query_leaves_conn_usable() {
+        let (client, mut server) = connected_pair().await;
+        let peer = tokio::spawn(async move {
+            expect_query(&mut server, "SELECT 1/0").await;
+            let body =
+                error_fields(&[(b'S', "ERROR"), (b'C', "22012"), (b'M', "division by zero")]);
+            let mut msg = vec![b'E'];
+            msg.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+            msg.extend_from_slice(&body);
+            msg.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+            server.write_all(&msg).await.unwrap();
+            expect_query(&mut server, "SELECT 2").await;
+            server.write_all(&query_reply(Some("2"))).await.unwrap();
+        });
+        let mut conn = ReplicationConn::from_test_socket(client);
+        let err = conn.query_rows("SELECT 1/0").await.unwrap_err();
+        assert!(format!("{err:#}").contains("division by zero"), "{err:#}");
+        assert!(conn.send_query("SELECT '\0'").await.is_err());
+        assert_eq!(conn.query_rows("SELECT 2").await.unwrap(), rows_of("2"));
+        peer.await.unwrap();
+    }
+
     // ── Minimal SCRAM-SHA-256 server (RFC 5802) for the auth peer ─────────────
 
     const SCRAM_ITERS: u32 = 4096;
@@ -975,6 +1088,7 @@ mod tests {
             tx: BytesMut::new(),
             server_params: Vec::new(),
             tls: false,
+            unread_queries: 0,
         };
         let payload: &[u8] = b"status-update";
         let mut expect = BytesMut::new();
