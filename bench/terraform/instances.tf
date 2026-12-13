@@ -1,10 +1,18 @@
+data "aws_ec2_instance_type" "bench" {
+  instance_type = var.instance_type
+}
+
+locals {
+  arm64 = contains(data.aws_ec2_instance_type.bench.supported_architectures, "arm64")
+}
+
 data "aws_ami" "ubuntu_noble" {
   most_recent = true
   owners      = ["099720109477"] # Canonical
 
   filter {
     name   = "name"
-    values = ["ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"]
+    values = ["ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-${local.arm64 ? "arm64" : "amd64"}-server-*"]
   }
 
   filter {
@@ -14,7 +22,7 @@ data "aws_ami" "ubuntu_noble" {
 
   filter {
     name   = "architecture"
-    values = ["x86_64"]
+    values = [local.arm64 ? "arm64" : "x86_64"]
   }
 
   filter {
