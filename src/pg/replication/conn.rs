@@ -29,6 +29,8 @@ pub struct PgConfig {
     pub application_name: String,
     pub sslmode: SslMode,
     pub tls: TlsParams,
+    /// Expected server cert SAN name if different from server address
+    pub tls_server_name: Option<String>,
 }
 
 impl PgConfig {
@@ -59,7 +61,13 @@ impl PgConfig {
             application_name: "walrus".into(),
             sslmode,
             tls,
+            tls_server_name: None,
         })
+    }
+
+    /// Name TLS verification and SNI use: `tls_server_name`, else `host`
+    pub fn tls_name(&self) -> &str {
+        self.tls_server_name.as_deref().unwrap_or(&self.host)
     }
 }
 
@@ -131,7 +139,7 @@ impl ReplicationConn {
             let raw = TcpStream::connect(&addr)
                 .await
                 .with_context(|| format!("connect to {addr}"))?;
-            let (sock, used_tls) = maybe_upgrade(raw, &cfg.host, cfg.sslmode, &cfg.tls)
+            let (sock, used_tls) = maybe_upgrade(raw, cfg.tls_name(), cfg.sslmode, &cfg.tls)
                 .await
                 .with_context(|| format!("tls negotiation against {addr}"))?;
             if used_tls {
@@ -727,6 +735,7 @@ mod tests {
             application_name: "walrus-test".into(),
             sslmode: SslMode::Prefer,
             tls: TlsParams::default(),
+            tls_server_name: None,
         };
         let err = ReplicationConn::connect(&cfg).await.err().unwrap();
         let s = format!("{err:#}");
@@ -786,6 +795,7 @@ mod tests {
             application_name: "walrus-auth-test".into(),
             sslmode: SslMode::Disable,
             tls: TlsParams::default(),
+            tls_server_name: None,
         }
     }
 
@@ -1184,5 +1194,153 @@ mod tests {
             .await
             .unwrap();
         sock.write_all(&auth_ok()).await.unwrap();
+    }
+
+    // ── TLS server-name override, end to end through a rustls backend ────────
+    //
+    // Dial 127.0.0.1 against a cert whose only SAN is DNS:primary.example
+    // (no IP SAN), as Ubicloud primaries present when dialed by address
+
+    // Throwaway P-256 CA and leaf (SAN DNS:primary.example), valid to 2126
+    const TLS_CA_CRT: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBmDCCAT+gAwIBAgIUb8m9IvD51SQKmzt/oCeRYdZiPTMwCgYIKoZIzj0EAwIw\n\
+GTEXMBUGA1UEAwwOd2FscnVzLXRlc3QtY2EwIBcNMjYxMjE0MDQzNjUwWhgPMjEy\n\
+NjExMjAwNDM2NTBaMBkxFzAVBgNVBAMMDndhbHJ1cy10ZXN0LWNhMFkwEwYHKoZI\n\
+zj0CAQYIKoZIzj0DAQcDQgAE0V/1AOGYuAGrgOEdS93yHvP41dZuaVAbXB1TBgyF\n\
+6EWQbTKqNnJZzIoyaIt+bH95PrbEP8TDunRBtZR1OyL4KaNjMGEwHQYDVR0OBBYE\n\
+FKdDhELKF/TOLUKx/VF2IYE0xDLRMB8GA1UdIwQYMBaAFKdDhELKF/TOLUKx/VF2\n\
+IYE0xDLRMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49\n\
+BAMCA0cAMEQCIHsFrwnYJj3PtNW+PlkO5W1GXl795lYXP0FNh1tCXW0rAiBJkyC6\n\
+7JjwcG3+3mgO+InmEZLza+QfUoAAn1U4Ol/4jw==\n\
+-----END CERTIFICATE-----\n";
+    const TLS_LEAF_CRT: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIByjCCAXCgAwIBAgIUauPhXDe5yu18oNjR25ITEaarJvwwCgYIKoZIzj0EAwIw\n\
+GTEXMBUGA1UEAwwOd2FscnVzLXRlc3QtY2EwIBcNMjYxMjE0MDQzNjUwWhgPMjEy\n\
+NjExMjAwNDM2NTBaMBoxGDAWBgNVBAMMD3ByaW1hcnkuZXhhbXBsZTBZMBMGByqG\n\
+SM49AgEGCCqGSM49AwEHA0IABC6w3diSMqAYra/S/EZHYv47fJxEchzfrje4PEGF\n\
+lrBEDnKQOyRZuGtgZz0Ba8xC7eI207diDVEfNUIl8ik5fSmjgZIwgY8wGgYDVR0R\n\
+BBMwEYIPcHJpbWFyeS5leGFtcGxlMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQD\n\
+AgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMB0GA1UdDgQWBBTaVpR6RW2Gv4B8Ab60\n\
+tumvsd6M1jAfBgNVHSMEGDAWgBSnQ4RCyhf0zi1Csf1RdiGBNMQy0TAKBggqhkjO\n\
+PQQDAgNIADBFAiB8vH3g/Rl2w6DaSemY0I9hDIOe9akNfNeLaVC7CWY+nwIhALZB\n\
+u6c+s/jrWTGCT9aqkxmhp4monPflMgTy47lgluWL\n\
+-----END CERTIFICATE-----\n";
+    const TLS_LEAF_KEY: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgzI/5JFoE2+NxdLr5\n\
+aVYrh1z7RHHJfdJ1VkUXYWVDsS2hRANCAAQusN3YkjKgGK2v0vxGR2L+O3ycRHIc\n\
+3643uDxBhZawRA5ykDskWbhrYGc9AWvMQu3iNtO3Yg1RHzVCJfIpOX0p\n\
+-----END PRIVATE KEY-----\n";
+
+    fn tls_ca_file() -> tempfile::NamedTempFile {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut f, TLS_CA_CRT.as_bytes()).unwrap();
+        f
+    }
+
+    /// SSLRequest -> 'S' -> rustls accept -> startup -> AuthenticationOk,
+    /// server_version, ReadyForQuery. Returns whether the handshake completed
+    async fn tls_backend(listener: TcpListener) -> bool {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        let certs = vec![CertificateDer::from_pem_slice(TLS_LEAF_CRT.as_bytes()).unwrap()];
+        let key = PrivateKeyDer::from_pem_slice(TLS_LEAF_KEY.as_bytes()).unwrap();
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req = [0u8; 8];
+        sock.read_exact(&mut req).await.unwrap();
+        sock.write_all(b"S").await.unwrap();
+        let Ok(mut tls) = acceptor.accept(sock).await else {
+            return false;
+        };
+        let mut len = [0u8; 4];
+        tls.read_exact(&mut len).await.unwrap();
+        let mut startup = vec![0u8; u32::from_be_bytes(len) as usize - 4];
+        tls.read_exact(&mut startup).await.unwrap();
+        let mut out = auth_ok();
+        let param = b"server_version\x0016.3\x00";
+        out.push(b'S');
+        out.extend_from_slice(&((4 + param.len()) as u32).to_be_bytes());
+        out.extend_from_slice(param);
+        out.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+        tls.write_all(&out).await.unwrap();
+        tls.flush().await.unwrap();
+        true
+    }
+
+    /// Connect to a local TLS backend at 127.0.0.1 with `sslmode`, the test
+    /// CA as root, and `name` as the server-name override
+    async fn connect_tls(sslmode: SslMode, name: Option<&str>) -> (Result<ReplicationConn>, bool) {
+        let ca = tls_ca_file();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let backend = tokio::spawn(tls_backend(listener));
+        let cfg = PgConfig {
+            port,
+            sslmode,
+            tls: TlsParams {
+                rootcert: Some(ca.path().to_str().unwrap().to_string()),
+                ..Default::default()
+            },
+            tls_server_name: name.map(str::to_string),
+            ..test_cfg(None)
+        };
+        let res = ReplicationConn::connect_with(&cfg, true).await;
+        (res, backend.await.unwrap())
+    }
+
+    #[test]
+    fn tls_name_defaults_to_host() {
+        let mut cfg = test_cfg(None);
+        assert_eq!(cfg.tls_name(), "127.0.0.1");
+        cfg.tls_server_name = Some("primary.example".into());
+        assert_eq!(cfg.tls_name(), "primary.example");
+    }
+
+    #[tokio::test]
+    async fn verify_full_with_server_name_override_connects() {
+        let (res, handshook) = connect_tls(SslMode::VerifyFull, Some("primary.example")).await;
+        let conn = res.expect("verify-full against the override name");
+        assert!(conn.tls);
+        assert!(handshook);
+    }
+
+    #[tokio::test]
+    async fn verify_full_without_override_rejects_ip_host() {
+        // 127.0.0.1 is not among the cert's SANs
+        let (res, handshook) = connect_tls(SslMode::VerifyFull, None).await;
+        let err = format!("{:#}", res.err().unwrap());
+        assert!(err.contains("rustls handshake"), "{err}");
+        assert!(err.contains(r#"not valid for name "127.0.0.1""#), "{err}");
+        assert!(!handshook);
+    }
+
+    #[tokio::test]
+    async fn verify_full_with_wrong_server_name_fails() {
+        let (res, handshook) = connect_tls(SslMode::VerifyFull, Some("other.example")).await;
+        let err = format!("{:#}", res.err().unwrap());
+        assert!(
+            err.contains(r#"not valid for name "other.example""#),
+            "{err}"
+        );
+        assert!(!handshook);
+    }
+
+    #[tokio::test]
+    async fn verify_ca_ignores_server_name() {
+        for name in [None, Some("primary.example"), Some("other.example")] {
+            let (res, handshook) = connect_tls(SslMode::VerifyCa, name).await;
+            let conn = res.unwrap_or_else(|e| panic!("verify-ca with {name:?}: {e:#}"));
+            assert!(conn.tls);
+            assert!(handshook);
+        }
     }
 }
