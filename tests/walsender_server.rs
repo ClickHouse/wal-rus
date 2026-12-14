@@ -47,6 +47,7 @@ fn client_config(port: u16, sslmode: SslMode) -> PgConfig {
         application_name: "walrus-server-test".into(),
         sslmode,
         tls: Default::default(),
+        tls_server_name: None,
     }
 }
 
@@ -101,6 +102,7 @@ async fn protocol_roundtrip_through_tcp() {
         application_name: "walrus-server-test".into(),
         sslmode: SslMode::Disable,
         tls: Default::default(),
+        tls_server_name: None,
     };
     let mut client = ReplicationConn::connect(&cfg)
         .await

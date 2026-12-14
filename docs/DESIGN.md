@@ -115,6 +115,13 @@ in every TLS mode; both required together. Encrypted keys
 (`PGSSLPASSWORD`) and libpq's `~/.postgresql/postgresql.{crt,key}` default
 location aren't honored, matching the env-only `PGSSLROOTCERT` handling.
 
+Server name: verify-full checks the cert, and SNI is sent, against
+`PgConfig::tls_server_name` when set, else `host`. This splits the name
+from the dial address the way libpq splits `host` from `hostaddr`, for
+callers that dial an IP whose cert carries only DNS SANs. Matching is
+rustls/webpki SAN-only, with no CN fallback. `PgConfig::resolve` leaves it
+unset; library callers set it.
+
 ## Tar streamer
 
 The BASE_BACKUP path reads with `tarball::Reader` (tar-framing) and writes
