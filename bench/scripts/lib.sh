@@ -95,6 +95,16 @@ if ! kill -0 "${SPID}" 2>/dev/null; then
 fi
 echo "sampler running pid=${SPID}"
 REMOTE
+  [ "${PERF:-0}" = 1 ] || return 0
+  log "starting perf record -> ${RESULT_DIR}/perf.data"
+  run_root "${RESULT_DIR}" "${PERF_FREQ:-499}" <<'REMOTE'
+set -eu
+RESULT_DIR="$1"; FREQ="$2"
+# System-wide so short-lived backup procs are caught; filter by comm later
+nohup perf record -e cpu-clock -a -g --call-graph fp -F "${FREQ}" -o "${RESULT_DIR}/perf.data" \
+  >"${RESULT_DIR}/perf.log" 2>&1 &
+echo $! >"${RESULT_DIR}/perf.pid"
+REMOTE
 }
 
 # Stop sampler, safe from EXIT trap
@@ -108,6 +118,12 @@ if [ -f "${RESULT_DIR}/sampler.pid" ]; then
   kill "${SPID}" 2>/dev/null || true
   for _ in $(seq 1 10); do kill -0 "${SPID}" 2>/dev/null || break; sleep 1; done
   kill -9 "${SPID}" 2>/dev/null || true
+fi
+if [ -f "${RESULT_DIR}/perf.pid" ]; then
+  PERF_PID="$(cat "${RESULT_DIR}/perf.pid")"
+  kill -INT "${PERF_PID}" 2>/dev/null || true
+  while kill -0 "${PERF_PID}" 2>/dev/null; do sleep 1; done
+  rm -f "${RESULT_DIR}/perf.pid"
 fi
 REMOTE
 }

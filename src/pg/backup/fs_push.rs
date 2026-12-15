@@ -29,6 +29,8 @@ use tokio::sync::{Mutex, mpsc};
 use crate::compression::{self, AsyncBufReader, AsyncReader};
 use crate::config::Settings;
 use crate::pg::backup::delta;
+#[cfg(target_os = "linux")]
+use crate::pg::backup::direct_read::DirectReader;
 use crate::pg::backup::increment::Format as IncrementFormat;
 use crate::pg::backup::push::{self, Finalize, PushArgs};
 use crate::pg::backup::tar_streamer::{
@@ -497,7 +499,14 @@ async fn pack_worker(
         // before the part channel closes (no finalize of a partial object)
         let upload = AbortOnDrop::new(upload);
         for e in &batch {
-            let written = append_entry(&mut builder, e, &delta_context, &mut res).await?;
+            let written = append_entry(
+                &mut builder,
+                e,
+                &delta_context,
+                settings.direct_io_block,
+                &mut res,
+            )
+            .await?;
             if written {
                 res.tar_file_sets
                     .entry(part_name.clone())
@@ -527,6 +536,7 @@ async fn append_entry(
     builder: &mut Writer<PartWriter>,
     e: &WalkEntry,
     delta_context: &Option<DeltaContext>,
+    direct_io_block: Option<usize>,
     res: &mut WorkerResult,
 ) -> Result<bool> {
     if matches!(e.kind, EntryKind::Dir) {
@@ -674,7 +684,7 @@ async fn append_entry(
             Ok(true)
         }
         DeltaClass::Passthrough => {
-            let Some(file) = open_walked(&e.abs).await? else {
+            let Some(file) = open_walked(&e.abs, direct_io_block).await? else {
                 return Ok(false);
             };
             let body = FixedSizeReader::new(file, e.size);
@@ -730,9 +740,18 @@ fn filter_changed_blocks(
 /// DROP TABLE unlinks a relation, pg_internal.init is recreated, etc. Returns
 /// None on ENOENT so the caller omits it — matching wal-g, which skips a file
 /// removed mid-backup; the unlink is in the WAL and replays on restore
-async fn open_walked(abs: &Path) -> Result<Option<BufReader<tokio::fs::File>>> {
-    match tokio::fs::File::open(abs).await {
-        Ok(f) => Ok(Some(BufReader::with_capacity(FILE_READ_BUF, f))),
+async fn open_walked(abs: &Path, direct_io_block: Option<usize>) -> Result<Option<AsyncBufReader>> {
+    let opened: std::io::Result<AsyncBufReader> = match direct_io_block {
+        #[cfg(target_os = "linux")]
+        Some(block) => DirectReader::open(abs.to_path_buf(), block)
+            .await
+            .map(|r| Box::pin(r) as _),
+        _ => tokio::fs::File::open(abs)
+            .await
+            .map(|f| Box::pin(BufReader::with_capacity(FILE_READ_BUF, f)) as _),
+    };
+    match opened {
+        Ok(r) => Ok(Some(r)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::warn!(
                 target = "backup_push",
@@ -1330,6 +1349,19 @@ mod tests {
     /// byte-clean through the async packer (uncompressed for a simple check)
     #[tokio::test]
     async fn pack_roundtrip_to_storage() {
+        pack_roundtrip(None).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn pack_roundtrip_direct_io() {
+        use crate::pg::backup::direct_read;
+        if direct_read::temp_dir_supports_o_direct() {
+            pack_roundtrip(Some(2 * direct_read::ALIGN)).await;
+        }
+    }
+
+    async fn pack_roundtrip(direct_io_block: Option<usize>) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("pgdata");
         write_file(&root, "PG_VERSION", b"16");
@@ -1352,6 +1384,7 @@ mod tests {
         let storage: DynStorage = Arc::new(FsStorage::new(store_dir.path()).unwrap());
         let settings = Settings {
             compression: Method::None,
+            direct_io_block,
             ..Default::default()
         };
 
@@ -1412,9 +1445,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let present = dir.path().join("here");
         std::fs::write(&present, b"x").unwrap();
-        assert!(open_walked(&present).await.unwrap().is_some());
+        assert!(open_walked(&present, None).await.unwrap().is_some());
         assert!(
-            open_walked(&dir.path().join("gone"))
+            open_walked(&dir.path().join("gone"), None)
                 .await
                 .unwrap()
                 .is_none()

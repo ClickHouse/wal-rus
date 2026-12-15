@@ -17,6 +17,8 @@ pub mod copy;
 pub mod delete;
 #[cfg(feature = "backup")]
 pub mod delta;
+#[cfg(all(feature = "backup", target_os = "linux"))]
+pub mod direct_read;
 #[cfg(feature = "backup")]
 pub mod fetch;
 #[cfg(feature = "backup")]

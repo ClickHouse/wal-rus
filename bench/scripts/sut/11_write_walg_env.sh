@@ -18,6 +18,7 @@ AWS_REGION="${AWS_REGION:-us-east-1}"
 COMPRESSION_METHOD="${WALG_COMPRESSION_METHOD:-lz4}"
 # Pre-record <group>_delta sidecars during wal-push
 USE_WAL_DELTA="${WALG_USE_WAL_DELTA:-}"
+DIRECT_IO="${WALG_DIRECT_IO:-}"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "ERROR: must run as root (use sudo) to write ${ENV_FILE}." >&2
@@ -67,6 +68,9 @@ fi
 # Omit unset sidecar flag, empty value fails walrus bool parse
 if [ -n "${USE_WAL_DELTA}" ]; then
   printf 'WALG_USE_WAL_DELTA=%s\n' "${USE_WAL_DELTA}" >> "${tmp}"
+fi
+if [ -n "${DIRECT_IO}" ]; then
+  printf 'WALG_DIRECT_IO=%s\n' "${DIRECT_IO}" >> "${tmp}"
 fi
 install -o postgres -g postgres -m 0600 "${tmp}" "${ENV_FILE}"
 rm -f "${tmp}"

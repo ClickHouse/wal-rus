@@ -74,7 +74,7 @@ resource "terraform_data" "bootstrap" {
     destination = "/home/ubuntu/walrus/bench/config.env"
   }
 
-  # m5d local NVMe is mounted by 00_mount_nvme.sh, so no SKIP_MOUNT
+  # Local NVMe is mounted by 00_mount_nvme.sh, so no SKIP_MOUNT
   provisioner "remote-exec" {
     inline = [
       "cd /home/ubuntu/walrus/bench && sudo sh setup.sh",
