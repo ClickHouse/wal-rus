@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::{Bytes, BytesMut};
@@ -31,8 +32,8 @@ use crate::pg::backup::tar_streamer::{self, DeltaContext, StreamerOpts, tablespa
 use crate::pg::backup::{
     BACKUP_NAME_PREFIX, BackupSentinelDto, BackupSentinelDtoV2, ExtendedMetadataDto,
     FileDescription, FilesMetadataDto, METADATA_DATETIME_FORMAT, TablespaceSpec,
-    files_metadata_key, format_backup_name, format_pg_lsn, metadata_key, sentinel_key,
-    tar_part_key, tar_partitions_prefix,
+    files_metadata_key, format_backup_name, format_pg_lsn, metadata_key,
+    parse_timeline_from_backup_name, sentinel_key, tar_part_key, tar_partitions_prefix,
 };
 use crate::pg::replication::PgConfig;
 use crate::pg::replication::base_backup::{
@@ -40,6 +41,8 @@ use crate::pg::replication::base_backup::{
     run_base_backup,
 };
 use crate::pg::replication::conn::ReplicationConn;
+use crate::pg::wal::fetch::find_object;
+use crate::pg::wal::segment::{SegmentName, wal_segment_size};
 use crate::storage::DynStorage;
 use crate::time::Timestamp;
 
@@ -66,6 +69,8 @@ pub struct PushArgs {
     pub increment_format: IncrementFormat,
     /// `--full`: explicit override to skip delta detection
     pub full: bool,
+    /// `--wait-for-archive`: hold sentinel upload until backup's WAL is in storage
+    pub wait_for_archive: bool,
 }
 
 pub async fn handle(
@@ -185,6 +190,8 @@ pub async fn handle(
         // wal-g push uploads tablespaces separately and ships WAL via
         // `wal-push`; inlining the segments would duplicate them
         wal: false,
+        // finalize_backup polls storage instead
+        no_wait: args.wait_for_archive,
     };
 
     let (tx, mut rx) = mpsc::channel::<Result<BackupEvent>>(2);
@@ -555,6 +562,17 @@ pub(crate) async fn finalize_backup(f: Finalize<'_>) -> Result<()> {
         compressed_size += put_counter.load(Ordering::Relaxed) as i64;
     }
 
+    if args.wait_for_archive {
+        wait_for_wal_archive(
+            storage,
+            settings.compression,
+            &backup_name,
+            start_lsn,
+            end_lsn,
+        )
+        .await?;
+    }
+
     // Emit files_metadata.json sidecar
     let files_meta = FilesMetadataDto {
         files: all_files,
@@ -625,6 +643,52 @@ pub(crate) async fn finalize_backup(f: Finalize<'_>) -> Result<()> {
         compressed_size,
     );
     println!("{backup_name}");
+    Ok(())
+}
+
+/// Upper bound on `--wait-for-archive` poll backoff, wal-g's fixed poll interval
+const ARCHIVE_WAIT_MAX_POLL: Duration = Duration::from_secs(60);
+
+/// Block until every WAL segment in `[start_lsn, end_lsn)` exists in storage,
+/// under any compression. Each lookup tries previous segment's extension first
+pub(crate) async fn wait_for_wal_archive(
+    storage: &DynStorage,
+    mut preferred: compression::Method,
+    backup_name: &str,
+    start_lsn: u64,
+    end_lsn: u64,
+) -> Result<()> {
+    let timeline = parse_timeline_from_backup_name(backup_name)
+        .ok_or_else(|| anyhow!("no timeline in backup name {backup_name}"))?;
+    let seg_size = wal_segment_size();
+    let mut seg = SegmentName::from_lsn(timeline, start_lsn, seg_size);
+    let last = SegmentName::from_lsn(timeline, end_lsn.saturating_sub(1), seg_size);
+    tracing::info!(
+        target = "backup_push",
+        "waiting for WAL segments {} through {} to be archived",
+        seg.format(),
+        last.format(),
+    );
+    let mut poll = Duration::from_secs(1);
+    while seg <= last {
+        let name = seg.format();
+        let found = find_object(storage.as_ref(), &name, preferred)
+            .await
+            .with_context(|| format!("stat archived WAL segment {name}"))?;
+        if let Some((_, method)) = found {
+            preferred = method;
+            seg = seg.next(seg_size);
+            poll = Duration::from_secs(1);
+            continue;
+        }
+        tracing::debug!(target = "backup_push", "waiting for WAL segment {name}");
+        tokio::time::sleep(poll).await;
+        poll = (poll * 2).min(ARCHIVE_WAIT_MAX_POLL);
+    }
+    tracing::info!(
+        target = "backup_push",
+        "all WAL segments required for backup are archived"
+    );
     Ok(())
 }
 
@@ -1017,5 +1081,40 @@ mod tests {
         assert_eq!(from_name.as_deref(), Some(parent.name.as_str()));
         assert!(full_name.is_some());
         assert_eq!(count, Some(parent.increment_count as i32));
+    }
+
+    #[tokio::test]
+    async fn wait_for_archive_covers_lsn_range() {
+        use crate::pg::backup::test_fixtures::{fs_store, lsn_for_seg, put_bytes};
+        let dir = tempfile::tempdir().unwrap();
+        let storage = fs_store(dir.path());
+        let name = format_backup_name(3, lsn_for_seg(10) + 1, wal_segment_size());
+        let wal = |seg: u32, ext: &str| {
+            let seg = SegmentName {
+                timeline: 3,
+                log_id: 0,
+                seg_no: seg,
+            }
+            .format();
+            format!("{}/{seg}{ext}", crate::pg::WAL_FOLDER)
+        };
+        put_bytes(&storage, &wal(10, ".zst"), Vec::new()).await;
+        put_bytes(&storage, &wal(11, ""), Vec::new()).await;
+        let wait = |end| {
+            let (storage, name) = (storage.clone(), name.clone());
+            async move {
+                let start = lsn_for_seg(10) + 1;
+                tokio::time::timeout(
+                    Duration::from_millis(100),
+                    wait_for_wal_archive(&storage, compression::Method::Zstd, &name, start, end),
+                )
+                .await
+            }
+        };
+        // end exactly at segment 12 boundary needs no record from segment 12
+        wait(lsn_for_seg(12)).await.unwrap().unwrap();
+        assert!(wait(lsn_for_seg(12) + 1).await.is_err());
+        put_bytes(&storage, &wal(12, ""), Vec::new()).await;
+        wait(lsn_for_seg(12) + 1).await.unwrap().unwrap();
     }
 }

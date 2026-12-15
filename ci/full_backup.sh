@@ -20,7 +20,7 @@ pg_dumpall -p "$PGPORT" -h "$PGHOST" -f "$WORKROOT/dump1.sql"
 psql -p "$PGPORT" -h "$PGHOST" -c "SELECT pg_switch_wal()" postgres
 sleep 5
 
-walrus backup-push
+walrus backup-push --wait-for-archive
 walrus backup-list
 
 pg_drop

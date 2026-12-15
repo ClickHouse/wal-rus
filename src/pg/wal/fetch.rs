@@ -17,10 +17,6 @@ use crate::storage::{DynStorage, StorageError};
 
 use super::segment::is_history_filename;
 
-// Fallback order covers wal-g's compressed formats plus uncompressed, so a
-// bucket written by any of (zstd, brotli, lz4, lzma, none) is readable.
-const CANDIDATE_EXTS: &[&str] = &["zst", "br", "lz4", "lzma", ""];
-
 /// Poll cadence while waiting on an in-flight prefetch (`running/<seg>`); wal-g
 /// HandleWALFetch uses 2 ms
 const PREFETCH_POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -255,22 +251,18 @@ fn candidate_keys(
     name: &str,
     preferred: compression::Method,
 ) -> impl Iterator<Item = (String, compression::Method)> {
-    let preferred_ext = preferred.extension();
-    std::iter::once(preferred_ext)
-        .chain(
-            CANDIDATE_EXTS
-                .iter()
-                .copied()
-                .filter(move |e| *e != preferred_ext),
-        )
-        .map(move |ext| {
+    let fallbacks = compression::Method::ALL
+        .into_iter()
+        .filter(move |m| *m != preferred && m.is_available());
+    std::iter::once(preferred)
+        .chain(fallbacks)
+        .map(move |method| {
+            let ext = method.extension();
             let key = if ext.is_empty() {
                 format!("{}/{}", pg::WAL_FOLDER, name)
             } else {
                 format!("{}/{}.{}", pg::WAL_FOLDER, name, ext)
             };
-            let method =
-                compression::Method::from_extension(ext).unwrap_or(compression::Method::None);
             (key, method)
         })
 }
@@ -309,7 +301,7 @@ pub async fn read_segment(
     Err(ArchiveNotFound(name.to_string()).into())
 }
 
-async fn find_object(
+pub(crate) async fn find_object(
     storage: &dyn crate::storage::Storage,
     name: &str,
     preferred: compression::Method,

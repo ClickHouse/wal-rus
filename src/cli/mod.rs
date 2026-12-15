@@ -204,6 +204,10 @@ pub enum Cmd {
         /// Force a full (non-delta) backup, ignoring `WALG_DELTA_MAX_STEPS`
         #[arg(long, conflicts_with = "delta_from_wal_summaries")]
         full: bool,
+        /// Wait until every WAL segment backup needs is in storage before
+        /// uploading sentinel. Requires `wal-push` to same storage
+        #[arg(long)]
+        wait_for_archive: bool,
     },
     /// Show sentinel + files_metadata summary for one backup
     BackupShow {
@@ -570,6 +574,7 @@ impl Cli {
                 increment_format,
                 full,
                 verify,
+                wait_for_archive,
             } => {
                 if verify {
                     tracing::debug!(
@@ -600,6 +605,7 @@ impl Cli {
                     delta_from_wal_summaries,
                     increment_format: increment_format.into(),
                     full,
+                    wait_for_archive,
                 };
                 backup::push::handle(&s, storage, args, cfg).await
             }
