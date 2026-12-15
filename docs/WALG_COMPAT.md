@@ -217,6 +217,11 @@ Without `GOOGLE_APPLICATION_CREDENTIALS`, tokens come from the GCE/GKE
 metadata server (the VM's attached service account). `GCE_METADATA_HOST` is
 not read.
 
+`WALG_GS_DISABLE_HTTP2_CLIENT=true` makes the GCS client use HTTP/1.1
+instead of negotiating HTTP/2, so each in-flight request gets its own
+connection. wal-g supports the same with `GODEBUG=http2client=0`, used to
+speed up GCS backups.
+
 ### Storage backends not implemented
 
 Azure, Alicloud OSS, Swift, and SSH backends are absent (see the

@@ -314,11 +314,14 @@ fn storage_from_uri(vars: &Vars, uri: &str, src: &StorageSettings) -> Result<Sto
             let endpoint = gcs_src
                 .and_then(|c| c.endpoint.clone())
                 .or_else(|| gcs_endpoint(vars));
+            let disable_http2_client =
+                gcs_src.is_some_and(|c| c.disable_http2_client) || gcs_disable_http2_client(vars)?;
             return Ok(StorageSettings::Gcs(gcs::GcsConfig {
                 bucket,
                 prefix,
                 credentials_path,
                 endpoint,
+                disable_http2_client,
             }));
         }
         #[cfg(not(feature = "gcs"))]
@@ -340,6 +343,11 @@ fn gcs_endpoint(vars: &Vars) -> Option<String> {
     vars.get("WALG_GS_ENDPOINT")
         .or_else(|| vars.get("STORAGE_EMULATOR_HOST"))
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(feature = "gcs")]
+fn gcs_disable_http2_client(vars: &Vars) -> Result<bool> {
+    vars.bool("WALG_GS_DISABLE_HTTP2_CLIENT", false)
 }
 
 #[cfg(any(feature = "s3", feature = "gcs"))]
@@ -474,6 +482,7 @@ fn detect_storage(vars: &Vars) -> Result<StorageSettings> {
                 prefix,
                 credentials_path: vars.get("GOOGLE_APPLICATION_CREDENTIALS"),
                 endpoint: gcs_endpoint(vars),
+                disable_http2_client: gcs_disable_http2_client(vars)?,
             }));
         }
     }
@@ -712,30 +721,51 @@ mod tests {
     #[cfg(feature = "gcs")]
     #[test]
     fn storage_from_uri_gs_inherits_then_falls_back_to_env() {
-        // gs src carries credentials_path -> inherited, env ignored
+        // gs src carries credentials_path and disable_http2_client -> inherited, env ignored
         {
-            let _g = EnvGuard::new(&[("GOOGLE_APPLICATION_CREDENTIALS", Some("/env/sa.json"))]);
+            let _g = EnvGuard::new(&[
+                ("GOOGLE_APPLICATION_CREDENTIALS", Some("/env/sa.json")),
+                ("WALG_GS_DISABLE_HTTP2_CLIENT", None),
+            ]);
             let src = StorageSettings::Gcs(gcs::GcsConfig {
                 bucket: "srcb".into(),
                 prefix: "srcp".into(),
                 credentials_path: Some("/src/sa.json".into()),
                 endpoint: None,
+                disable_http2_client: true,
             });
             let s = storage_from_uri(&Vars::default(), "gs://dstb/dst/pre", &src).unwrap();
             let StorageSettings::Gcs(c) = s else { panic!() };
             assert_eq!(c.bucket, "dstb");
             assert_eq!(c.prefix, "dst/pre");
             assert_eq!(c.credentials_path.as_deref(), Some("/src/sa.json"));
+            assert!(c.disable_http2_client);
         }
-        // non-gcs src -> credentials_path falls back to env
+        // non-gcs src -> credentials_path and disable_http2_client fall back to env
         {
-            let _g = EnvGuard::new(&[("GOOGLE_APPLICATION_CREDENTIALS", Some("/env/sa.json"))]);
+            let _g = EnvGuard::new(&[
+                ("GOOGLE_APPLICATION_CREDENTIALS", Some("/env/sa.json")),
+                ("WALG_GS_DISABLE_HTTP2_CLIENT", None),
+            ]);
             let src = StorageSettings::Fs { path: "/x".into() };
             let s = storage_from_uri(&Vars::default(), "gs://b", &src).unwrap();
             let StorageSettings::Gcs(c) = s else { panic!() };
             assert_eq!(c.bucket, "b");
             assert_eq!(c.prefix, "");
             assert_eq!(c.credentials_path.as_deref(), Some("/env/sa.json"));
+            assert!(!c.disable_http2_client);
+        }
+        {
+            let _g = EnvGuard::new(&[("WALG_GS_DISABLE_HTTP2_CLIENT", Some("true"))]);
+            let src = StorageSettings::Fs { path: "/x".into() };
+            let s = storage_from_uri(&Vars::default(), "gs://b", &src).unwrap();
+            let StorageSettings::Gcs(c) = s else { panic!() };
+            assert!(c.disable_http2_client);
+        }
+        {
+            let _g = EnvGuard::new(&[("WALG_GS_DISABLE_HTTP2_CLIENT", Some("bogus"))]);
+            let src = StorageSettings::Fs { path: "/x".into() };
+            assert!(storage_from_uri(&Vars::default(), "gs://b", &src).is_err());
         }
     }
 
@@ -846,12 +876,14 @@ mod tests {
                 ("WALG_S3_PREFIX", None),
                 ("WALG_GS_PREFIX", Some("gs://gbkt/walg/")),
                 ("GOOGLE_APPLICATION_CREDENTIALS", Some("/creds/sa.json")),
+                ("WALG_GS_DISABLE_HTTP2_CLIENT", Some("on")),
             ]);
             let s = detect_storage(&Vars::default()).unwrap();
             let StorageSettings::Gcs(c) = s else { panic!() };
             assert_eq!(c.bucket, "gbkt");
             assert_eq!(c.prefix, "walg");
             assert_eq!(c.credentials_path.as_deref(), Some("/creds/sa.json"));
+            assert!(c.disable_http2_client);
         }
         // nothing configured -> error
         {
@@ -907,6 +939,7 @@ mod tests {
                 prefix: "gp".into(),
                 credentials_path: Some(sa.to_string_lossy().into()),
                 endpoint: None,
+                disable_http2_client: false,
             }),
             RetryPolicy::default(),
         )
