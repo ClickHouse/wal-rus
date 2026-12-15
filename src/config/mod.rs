@@ -26,6 +26,9 @@ pub struct Settings {
     pub upload_concurrency: usize,
     /// `WALG_UPLOAD_DISK_CONCURRENCY`: tar packers for filesystem backup-push
     pub upload_disk_concurrency: usize,
+    /// `WALG_DIRECT_IO`: O_DIRECT reads of full files in filesystem backup-push,
+    /// `WALG_DIRECT_IO_BLOCK_COUNT` × 4 KiB per read
+    pub direct_io_block: Option<usize>,
     /// `WALG_UPLOAD_QUEUE`: buffer between part producer & uploader workers.
     /// Caps how many parts may sit fully-finalized waiting for an uploader
     pub upload_queue: usize,
@@ -99,6 +102,7 @@ impl Default for Settings {
             compression_level: 3,
             upload_concurrency: 1,
             upload_disk_concurrency: 1,
+            direct_io_block: None,
             upload_queue: 1,
             download_concurrency: 1,
             prevent_wal_overwrite: false,
@@ -134,6 +138,7 @@ impl Settings {
         let compression_level = vars.int("WALG_COMPRESSION_LEVEL", 1)? as i32;
         let upload_concurrency = upload_concurrency(vars)?;
         let upload_disk_concurrency = upload_disk_concurrency(vars)?;
+        let direct_io_block = direct_io_block(vars)?;
         let upload_queue = vars.int("WALG_UPLOAD_QUEUE", 2)?.max(1) as usize;
         let download_concurrency = download_concurrency(vars)?;
         let prevent_wal_overwrite = vars.bool("WALG_PREVENT_WAL_OVERWRITE", false)?;
@@ -153,6 +158,7 @@ impl Settings {
             compression_level,
             upload_concurrency,
             upload_disk_concurrency,
+            direct_io_block,
             upload_queue,
             download_concurrency,
             prevent_wal_overwrite,
@@ -504,6 +510,20 @@ fn parse_uri_prefix(uri: &str, scheme: &str) -> Result<(String, String)> {
 /// worker threads for backup-push
 pub fn upload_concurrency(vars: &Vars) -> Result<usize> {
     Ok(vars.int("WALG_UPLOAD_CONCURRENCY", 4)?.max(1) as usize)
+}
+
+fn direct_io_block(vars: &Vars) -> Result<Option<usize>> {
+    if !vars.bool("WALG_DIRECT_IO", false)? {
+        return Ok(None);
+    }
+    if !cfg!(target_os = "linux") {
+        bail!("WALG_DIRECT_IO is only supported on Linux");
+    }
+    let count = vars.int("WALG_DIRECT_IO_BLOCK_COUNT", 1024)?;
+    if count <= 0 {
+        bail!("WALG_DIRECT_IO_BLOCK_COUNT is expected to be positive but is: {count}");
+    }
+    Ok(Some(count as usize * 4096))
 }
 
 /// `WALG_UPLOAD_DISK_CONCURRENCY`, else `WALG_UPLOAD_CONCURRENCY`. wal-g splits

@@ -58,6 +58,7 @@ default would still catch a missed block by its page LSN.
 | Backends | `file://`, `s3://`, `gs://` only; no azure / oss / swift / sh |
 | statsd (`WALG_STATSD_*`) | not implemented |
 | catchup-push / -fetch / -send / -receive / -list | not implemented |
+| `WALG_DIRECT_IO` | Linux only. O_DIRECT applies to full-file reads of `backup-push <PGDATA>`; delta increments read through page cache. wal-g also uses it for increments. `WALG_DIRECT_IO_BLOCK_COUNT` defaults to 1024 (4 MiB reads) vs wal-g 32, since 128 KiB reads with one in flight per file starve NVMe |
 | Windows | non-goal |
 | Other databases (mongo, mysql, redis, …) | non-goal, Postgres only |
 
@@ -102,7 +103,6 @@ Partial support:
 - `WALG_SENTINEL_USER_DATA`
 - `WALG_UPLOAD_WAL_METADATA`
 - `WALG_TAR_DISABLE_FSYNC`
-- `WALG_DIRECT_IO`
 - `PG_READY_RENAME`
 - `WALG_SLOTNAME`
 - `WALG_PG_WAL_SIZE`

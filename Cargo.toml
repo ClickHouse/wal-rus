@@ -144,7 +144,7 @@ replication = [
 ]
 # backup-push / backup-fetch, delta backups, WAL summaries. Metadata-only
 # commands (backup-list/show/mark, delete, copy) don't need it
-backup = ["replication", "dep:tokio-util", "dep:tar-framing", "dep:roaring", "dep:crc32c"]
+backup = ["replication", "dep:libc", "dep:tokio-util", "dep:tar-framing", "dep:roaring", "dep:crc32c"]
 
 # Enabled only on the VM test runner: hits a real PG cluster at PGPORT
 vm-test = []

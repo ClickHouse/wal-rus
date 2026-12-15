@@ -15,7 +15,7 @@ variable "profile" {
 variable "instance_type" {
   description = "All-in-one bench box: PG18 + wal-g/walrus daemons + local pgbench driver. Needs a local NVMe instance-store (the 'd' family) for /dat (PGDATA, WAL, restore)."
   type        = string
-  default     = "m5d.2xlarge"
+  default     = "r8gd.8xlarge"
 }
 
 variable "my_ip" {
