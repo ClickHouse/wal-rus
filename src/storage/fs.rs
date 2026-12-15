@@ -89,11 +89,11 @@ impl Storage for FsStorage {
     }
 
     async fn list(&self, prefix: &str) -> Result<ObjectStream> {
-        let base = self.full(prefix);
+        // object store semantics, prefix may end mid file name
+        let dir = &prefix[..prefix.rfind('/').map_or(0, |i| i + 1)];
         let mut out = Vec::new();
-        if base.exists() {
-            walk(&base, &self.root, &mut out).await?;
-        }
+        walk(&self.full(dir), &self.root, &mut out).await?;
+        out.retain(|m| m.key.starts_with(prefix));
         Ok(Box::pin(stream::iter(out).map(Ok)))
     }
 
@@ -221,6 +221,14 @@ mod tests {
             .await;
         keys.sort();
         assert_eq!(keys, vec!["a/b.txt", "a/c/d.txt"]);
+        let keys: Vec<String> = s
+            .list("a/b")
+            .await
+            .unwrap()
+            .map(|r| r.unwrap().key)
+            .collect()
+            .await;
+        assert_eq!(keys, vec!["a/b.txt"]);
     }
 
     #[tokio::test]

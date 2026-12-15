@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use tokio::fs;
 use tokio::io::AsyncReadExt;
 
-use crate::compression;
+use crate::compression::{self, AsyncReader};
 use crate::config::Settings;
 use crate::pg;
 use crate::storage::{DynStorage, StorageError};
@@ -20,13 +20,15 @@ use super::segment::is_history_filename;
 /// Poll cadence while waiting on an in-flight prefetch (`running/<seg>`); wal-g
 /// HandleWALFetch uses 2 ms
 const PREFETCH_POLL_INTERVAL: Duration = Duration::from_millis(2);
-/// Abandon the wait after this many polls without the running file growing
-/// (~200 ms), presuming a dead/too-slow prefetcher (wal-g maxSizeStallTerations)
+/// Abandon the wait after this many polls without the running file growing or
+/// its mtime advancing (~200 ms), presuming a dead/too-slow prefetcher (wal-g
+/// maxSizeStallTerations)
 const PREFETCH_MAX_STALLS: u32 = 100;
 /// Batch downloads into fewer blocking-pool writes
 const WRITE_BUF_CAPACITY: usize = 256 << 10;
-/// Write partial chunk after this long so slow download keeps its running file
-/// growing, half of window after which waiting wal-fetch presumes it stalled
+/// Write partial chunk, or bump mtime when no bytes arrived, after this long so
+/// slow download keeps its running file live, half of window after which
+/// waiting wal-fetch presumes it stalled
 const WRITE_PROGRESS_INTERVAL: Duration = Duration::from_millis(
     PREFETCH_POLL_INTERVAL.as_millis() as u64 * PREFETCH_MAX_STALLS as u64 / 2,
 );
@@ -69,10 +71,7 @@ pub async fn handle(
         settings.compression
     };
 
-    let (key, method) = match find_object(storage.as_ref(), name, preferred).await? {
-        Some(p) => p,
-        None => return Err(ArchiveNotFound(name.to_string()).into()),
-    };
+    let (key, method, body) = open_object(storage.as_ref(), name, preferred).await?;
 
     // tmp + atomic rename so PG never observes a partial segment at `dst`
     let tmp = tmp_path(dst);
@@ -82,7 +81,7 @@ pub async fn handle(
     let mut out = fs::File::create(&tmp)
         .await
         .with_context(|| format!("create {}", tmp.display()))?;
-    stream_object_into(settings, &storage, &key, method, &mut out).await?;
+    stream_object_into(settings, body, method, &mut out).await?;
     drop(out);
     fs::rename(&tmp, dst)
         .await
@@ -156,20 +155,15 @@ fn fork_prefetch(name: &str, pg_wal: &Path, config: Option<&Path>) {
     }
 }
 
-/// Stream a located object into `out`: network throttle, decrypt, decompress.
+/// Stream an opened object into `out`: network throttle, decrypt, decompress.
 /// Shared by the direct fetch (writes a tmp then renames) and the prefetch
 /// worker (writes `running/<seg>` in place so wal-fetch can observe its growth)
 async fn stream_object_into(
     settings: &Settings,
-    storage: &DynStorage,
-    key: &str,
+    body: AsyncReader,
     method: compression::Method,
     out: &mut fs::File,
 ) -> Result<()> {
-    let body = storage
-        .get(key)
-        .await
-        .with_context(|| format!("get {key}"))?;
     let throttled = settings.throttle_network(body);
     let decrypted = settings.decrypt(throttled);
     write_decoded(compression::decode(method, decrypted), out).await
@@ -201,6 +195,8 @@ async fn write_decoded(
             }
         }
         if len == 0 {
+            // no bytes this interval, bump mtime so waiting wal-fetch sees liveness
+            file.set_modified(std::time::SystemTime::now())?;
             continue;
         }
         (file, buf) = tokio::task::spawn_blocking(move || {
@@ -216,19 +212,18 @@ async fn write_decoded(
 /// Download `name` straight into `out_path` for the prefetch worker — no tmp
 /// indirection, so the partial is visible at `running/<seg>` while it downloads
 /// and a concurrent wal-fetch can watch it grow (wal-g prefetchFile). Created
-/// exclusively: `Ok(false)` means another prefetcher already owns it, so leave
-/// it untouched (wal-g O_EXCL parity). Prefetch never targets history files, so
-/// the configured compression is always the preferred extension
+/// exclusively after GET so an empty file never waits on candidate probes and
+/// trips wal-fetch stall detection. `Ok(false)` means another prefetcher owns
+/// it, so leave it untouched (wal-g O_EXCL parity). Prefetch never targets
+/// history files, so the configured compression is always the preferred
+/// extension
 pub(super) async fn download_to_running(
     settings: &Settings,
     storage: &DynStorage,
     name: &str,
     out_path: &Path,
 ) -> Result<bool> {
-    let (key, method) = match find_object(storage.as_ref(), name, settings.compression).await? {
-        Some(p) => p,
-        None => return Err(ArchiveNotFound(name.to_string()).into()),
-    };
+    let (_, method, body) = open_object(storage.as_ref(), name, settings.compression).await?;
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent).await?;
     }
@@ -242,7 +237,10 @@ pub(super) async fn download_to_running(
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
         Err(e) => return Err(e).with_context(|| format!("create {}", out_path.display())),
     };
-    stream_object_into(settings, storage, &key, method, &mut out).await?;
+    if let Err(e) = stream_object_into(settings, body, method, &mut out).await {
+        let _ = fs::remove_file(out_path).await;
+        return Err(e);
+    }
     Ok(true)
 }
 
@@ -268,11 +266,7 @@ fn candidate_keys(
 }
 
 /// Read one archived WAL object whole, over the same throttle, decrypt and
-/// decompress chain [`handle`] uses, without staging it on disk.
-///
-/// Unlike [`handle`], fetches each candidate directly instead of probing for
-/// it: a bucket written under one compression costs one request, not an
-/// existence check per extension
+/// decompress chain [`handle`] uses, without staging it on disk
 pub async fn read_segment(
     settings: &Settings,
     storage: &DynStorage,
@@ -283,38 +277,32 @@ pub async fn read_segment(
     } else {
         settings.compression
     };
-    for (key, method) in candidate_keys(name, preferred) {
-        let body = match storage.get(&key).await {
-            Ok(body) => body,
-            Err(StorageError::NotFound(_)) => continue,
-            Err(e) => return Err(anyhow::Error::new(e).context(format!("get {key}"))),
-        };
-        let mut decoded =
-            compression::decode(method, settings.decrypt(settings.throttle_network(body)));
-        let mut bytes = Vec::new();
-        decoded
-            .read_to_end(&mut bytes)
-            .await
-            .with_context(|| format!("read {key}"))?;
-        return Ok(bytes);
-    }
-    Err(ArchiveNotFound(name.to_string()).into())
+    let (key, method, body) = open_object(storage.as_ref(), name, preferred).await?;
+    let mut decoded =
+        compression::decode(method, settings.decrypt(settings.throttle_network(body)));
+    let mut bytes = Vec::new();
+    decoded
+        .read_to_end(&mut bytes)
+        .await
+        .with_context(|| format!("read {key}"))?;
+    Ok(bytes)
 }
 
-pub(crate) async fn find_object(
+/// GET each candidate key directly rather than probing existence first, so a
+/// hit on configured compression costs one request
+async fn open_object(
     storage: &dyn crate::storage::Storage,
     name: &str,
     preferred: compression::Method,
-) -> Result<Option<(String, compression::Method)>> {
+) -> Result<(String, compression::Method, AsyncReader)> {
     for (key, method) in candidate_keys(name, preferred) {
-        match storage.exists(&key).await {
-            Ok(true) => return Ok(Some((key, method))),
-            Ok(false) => continue,
+        match storage.get(&key).await {
+            Ok(body) => return Ok((key, method, body)),
             Err(StorageError::NotFound(_)) => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("get {key}"))),
         }
     }
-    Ok(None)
+    Err(ArchiveNotFound(name.to_string()).into())
 }
 
 /// wal-g `checkWALFileMagic`: the first four bytes of a WAL segment, read as a
@@ -348,9 +336,9 @@ fn tmp_path(dst: &Path) -> PathBuf {
 /// download, mirroring wal-g HandleWALFetch. When dst's parent looks like a
 /// pg_wal directory: promote a ready segment by rename; else, while a prefetch
 /// is mid-flight at `running/<seg>`, poll until it completes (promote) or stalls
-/// (~200 ms of no growth → presume dead, reclaim, fall back to a direct
-/// download). Returns true when `dst` was satisfied from prefetch, false to
-/// download. Any unexpected error or missing prefetch dir falls through
+/// (~200 ms without growth or mtime change → presume dead, reclaim, fall back
+/// to a direct download). Returns true when `dst` was satisfied from prefetch,
+/// false to download. Any unexpected error or missing prefetch dir falls through
 async fn try_promote_prefetched(name: &str, dst: &Path, over: Option<&Path>) -> Result<bool> {
     let Some(parent) = dst.parent() else {
         return Ok(false);
@@ -358,7 +346,7 @@ async fn try_promote_prefetched(name: &str, dst: &Path, over: Option<&Path>) -> 
     let ready = super::prefetch::prefetched_path(parent, name, over);
     let running = super::prefetch::running_dir(parent, over).join(name);
 
-    let mut seen_size: i64 = -1;
+    let mut seen = None;
     let mut stalls = 0u32;
     loop {
         match fs::metadata(&ready).await {
@@ -407,9 +395,9 @@ async fn try_promote_prefetched(name: &str, dst: &Path, over: Option<&Path>) -> 
         // No ready file yet — is a prefetch downloading it right now?
         match fs::metadata(&running).await {
             Ok(m) => {
-                let size = m.len() as i64;
-                if size > seen_size {
-                    seen_size = size;
+                let progress = Some((m.len(), m.modified().ok()));
+                if progress != seen {
+                    seen = progress;
                     stalls = 0;
                 } else {
                     stalls += 1;
