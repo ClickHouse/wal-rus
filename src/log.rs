@@ -36,3 +36,21 @@ pub fn reconfigure() {
         tracing::warn!("reload log filter: {e}");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconfigure_reloads_until_subscriber_drops() {
+        reconfigure(); // uninitialized: no-op
+        let (layer, handle) = reload::Layer::new(EnvFilter::new("off"));
+        let subscriber = Registry::default().with(layer);
+        assert!(RELOAD.set(handle).is_ok());
+        reconfigure();
+        drop(subscriber);
+        // handle outlives its subscriber: reload fails and warns
+        reconfigure();
+        assert!(RELOAD.get().unwrap().with_current(|_| ()).is_err());
+    }
+}

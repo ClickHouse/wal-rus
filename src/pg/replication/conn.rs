@@ -108,7 +108,7 @@ pub struct ReplicationConn {
 
 impl ReplicationConn {
     #[cfg(test)]
-    pub(crate) fn from_test_socket(socket: TcpStream) -> Self {
+    pub(crate) fn from_test_socket(socket: impl SocketStream + 'static) -> Self {
         Self {
             socket: Box::new(socket),
             rx: BytesMut::with_capacity(64 * 1024),
@@ -220,8 +220,7 @@ impl ReplicationConn {
     /// Send a CopyData payload (used to deliver standby status updates
     /// during a START_REPLICATION session)
     pub async fn send_copy_data(&mut self, payload: &[u8]) -> Result<()> {
-        let msg = frontend::CopyData::new(payload)
-            .map_err(|e| anyhow::anyhow!("copy-data frame: {e}"))?;
+        let msg = frontend::CopyData::new(payload).context("copy-data frame")?;
         msg.write(&mut self.tx);
         self.flush().await
     }
@@ -654,13 +653,6 @@ mod tests {
         out
     }
 
-    fn error_body(fields: &[(u8, &str)]) -> postgres_protocol::message::backend::ErrorResponseBody {
-        match framed(b'E', &error_fields(fields)) {
-            Message::ErrorResponse(b) => b,
-            other => panic!("expected ErrorResponse, got {}", message_kind(&other)),
-        }
-    }
-
     #[test]
     fn parses_server_version() {
         assert_eq!(parse_server_version("16.3"), Some(160003));
@@ -695,30 +687,33 @@ mod tests {
             "ParameterStatus"
         );
         assert_eq!(
-            message_kind(&Message::ErrorResponse(error_body(&[(b'C', "X")]))),
+            message_kind(&framed(b'E', &error_fields(&[(b'C', "X")]))),
             "ErrorResponse"
         );
-    }
-
-    #[test]
-    fn error_message_and_code_extract_fields() {
-        let body = error_body(&[
-            (b'S', "ERROR"),
-            (b'C', "42710"),
-            (b'M', "duplicate object"),
-            (b'D', "ignored detail"),
-        ]);
-        assert_eq!(error_message(&body), "ERROR 42710: duplicate object");
-        assert_eq!(error_code(&body), "42710");
-
-        // 'V' (localized severity) also populates the severity slot
-        let v_only = error_body(&[(b'V', "FATAL"), (b'M', "boom")]);
-        assert_eq!(error_message(&v_only), "FATAL : boom");
-
-        // missing fields -> empty pieces, no panic; absent code is ""
-        let bare = error_body(&[(b'M', "lonely")]);
-        assert_eq!(error_message(&bare), " : lonely");
-        assert_eq!(error_code(&bare), "");
+        assert_eq!(
+            message_kind(&framed(b'R', &3i32.to_be_bytes())),
+            "AuthenticationCleartextPassword"
+        );
+        assert_eq!(
+            message_kind(&framed(b'R', &[0, 0, 0, 5, 1, 2, 3, 4])),
+            "AuthenticationMd5Password"
+        );
+        assert_eq!(
+            message_kind(&framed(b'R', &auth_sasl(&[])[5..])),
+            "AuthenticationSasl"
+        );
+        assert_eq!(
+            message_kind(&framed(b'R', &[0, 0, 0, 11, b'x'])),
+            "AuthenticationSaslContinue"
+        );
+        assert_eq!(
+            message_kind(&framed(b'R', &[0, 0, 0, 12, b'x'])),
+            "AuthenticationSaslFinal"
+        );
+        assert_eq!(message_kind(&framed(b'd', b"x")), "CopyData");
+        assert_eq!(message_kind(&framed(b'G', &[0, 0, 0])), "CopyInResponse");
+        assert_eq!(message_kind(&framed(b'H', &[0, 0, 0])), "CopyOutResponse");
+        assert_eq!(message_kind(&framed(b'n', &[])), "Other");
     }
 
     #[tokio::test]
@@ -938,17 +933,14 @@ mod tests {
         peer.await.unwrap();
     }
 
-    /// Backend reply to a one-column simple query: optional `DataRow`, then
+    /// Backend reply to a one-column simple query: `DataRow`, then
     /// `CommandComplete` and `ReadyForQuery`
-    fn query_reply(val: Option<&str>) -> Vec<u8> {
-        let mut out = Vec::new();
-        if let Some(v) = val {
-            out.push(b'D');
-            out.extend_from_slice(&((4 + 2 + 4 + v.len()) as u32).to_be_bytes());
-            out.extend_from_slice(&1u16.to_be_bytes());
-            out.extend_from_slice(&(v.len() as u32).to_be_bytes());
-            out.extend_from_slice(v.as_bytes());
-        }
+    fn query_reply(v: &str) -> Vec<u8> {
+        let mut out = vec![b'D'];
+        out.extend_from_slice(&((4 + 2 + 4 + v.len()) as u32).to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&(v.len() as u32).to_be_bytes());
+        out.extend_from_slice(v.as_bytes());
         out.extend_from_slice(&[b'C', 0, 0, 0, 13]);
         out.extend_from_slice(b"SELECT 1\0");
         out.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
@@ -972,9 +964,9 @@ mod tests {
         let (client, mut server) = connected_pair().await;
         let peer = tokio::spawn(async move {
             expect_query(&mut server, "SELECT 1").await;
-            server.write_all(&query_reply(Some("1"))).await.unwrap();
+            server.write_all(&query_reply("1")).await.unwrap();
             expect_query(&mut server, "SELECT 2").await;
-            server.write_all(&query_reply(Some("2"))).await.unwrap();
+            server.write_all(&query_reply("2")).await.unwrap();
         });
         let mut conn = ReplicationConn::from_test_socket(client);
         conn.send_query("SELECT 1").await.unwrap();
@@ -989,9 +981,9 @@ mod tests {
         let (client, mut server) = connected_pair().await;
         let peer = tokio::spawn(async move {
             expect_query(&mut server, "SELECT 1").await;
-            server.write_all(&query_reply(Some("1"))).await.unwrap();
+            server.write_all(&query_reply("1")).await.unwrap();
             expect_query(&mut server, "SELECT 2").await;
-            server.write_all(&query_reply(Some("2"))).await.unwrap();
+            server.write_all(&query_reply("2")).await.unwrap();
         });
         let mut conn = ReplicationConn::from_test_socket(client);
         frontend::query("SELECT 1", &mut conn.tx).unwrap();
@@ -1015,7 +1007,7 @@ mod tests {
             msg.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
             server.write_all(&msg).await.unwrap();
             expect_query(&mut server, "SELECT 2").await;
-            server.write_all(&query_reply(Some("2"))).await.unwrap();
+            server.write_all(&query_reply("2")).await.unwrap();
         });
         let mut conn = ReplicationConn::from_test_socket(client);
         let err = conn.query_rows("SELECT 1/0").await.unwrap_err();
@@ -1025,61 +1017,307 @@ mod tests {
         peer.await.unwrap();
     }
 
+    // ── Fault injection against a scripted peer ──────────────────────────────
+
+    use crate::pg::replication::test_peer::{self, Peer};
+    use tokio::io::DuplexStream;
+
+    fn pair() -> (ReplicationConn, Peer<DuplexStream>) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        (ReplicationConn::from_test_socket(client), Peer::new(server))
+    }
+
+    /// Run `connect_with` against a unix-socket peer that answers startup with
+    /// `params`, then stages `extra` before ReadyForQuery is read
+    async fn connect_unix(params: &[(&str, &str)], extra: &[u8]) -> Result<ReplicationConn> {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join(".s.PGSQL.5432")).unwrap();
+        let cfg = PgConfig {
+            host: format!("{}/", dir.path().display()),
+            port: 5432,
+            ..test_cfg(None)
+        };
+        let peer = async {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut peer = Peer::new(sock);
+            peer.tx.extend_from_slice(extra);
+            peer.startup(params).await;
+            peer
+        };
+        let (conn, _peer) = tokio::join!(ReplicationConn::connect_with(&cfg, false), peer);
+        conn
+    }
+
+    #[tokio::test]
+    async fn connect_checks_server_version() {
+        let conn = connect_unix(
+            &[("server_version", "15.0"), ("server_version", "17.2")],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            conn.server_pg_version(),
+            170002,
+            "later ParameterStatus wins"
+        );
+        for (params, needle) in [
+            (&[][..], "did not send server_version"),
+            (
+                &[("server_version", "devel")][..],
+                "cannot parse server_version",
+            ),
+            (&[("server_version", "14.9")][..], "15 or newer is required"),
+        ] {
+            let err = connect_unix(params, &[]).await.err().unwrap();
+            assert!(format!("{err:#}").contains(needle), "{err:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_rejects_error_and_stray_messages() {
+        let mut err = BytesMut::new();
+        test_peer::error(&mut err, &[(b'V', "FATAL"), (b'M', "too many clients")]);
+        let res = connect_unix(&[], &[]).await;
+        assert!(res.is_err());
+        // staged ahead of AuthenticationOk, so auth sees them first
+        let e = connect_unix(&[], &err).await.err().unwrap();
+        assert!(
+            format!("{e:#}").contains("auth: FATAL : too many clients"),
+            "{e:#}"
+        );
+        let mut stray = BytesMut::new();
+        test_peer::ready(&mut stray);
+        let e = connect_unix(&[], &stray).await.err().unwrap();
+        assert!(
+            format!("{e:#}").contains("unexpected auth message"),
+            "{e:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn await_ready_for_query_rejects_error_and_stray_messages() {
+        let (mut conn, mut peer) = pair();
+        test_peer::msg(&mut peer.tx, b'K', &[0, 0, 0, 1, 0, 0, 0, 2]);
+        test_peer::error(
+            &mut peer.tx,
+            &[(b'S', "FATAL"), (b'C', "57P03"), (b'M', "starting up")],
+        );
+        peer.flush().await;
+        let err = conn.await_ready_for_query().await.unwrap_err();
+        assert_eq!(format!("{err:#}"), "startup: FATAL 57P03: starting up");
+        test_peer::copy_done(&mut peer.tx);
+        peer.flush().await;
+        let err = conn.await_ready_for_query().await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected startup message"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_connect_failure_names_address() {
+        let cfg = test_cfg(None);
+        let err = ReplicationConn::connect(&cfg).await.err().unwrap();
+        assert!(
+            format!("{err:#}").contains("connect to 127.0.0.1:0"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_abandoned_in_copy_mode_bails() {
+        let (mut conn, mut peer) = pair();
+        conn.send_query("START_REPLICATION 0/0").await.unwrap();
+        test_peer::copy_out_response(&mut peer.tx);
+        peer.flush().await;
+        let err = conn.send_query("SELECT 1").await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("abandoned in copy mode"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn identify_system_without_rows_bails() {
+        let (mut conn, mut peer) = pair();
+        let (res, ()) = tokio::join!(conn.identify_system(), async {
+            peer.query().await;
+            peer.reply_rows(&["systemid"], &[]).await;
+        });
+        assert!(format!("{:#}", res.unwrap_err()).contains("returned no rows"));
+    }
+
+    #[tokio::test]
+    async fn collect_command_rows_rejects_error_and_stray_messages() {
+        let (mut conn, mut peer) = pair();
+        test_peer::error(
+            &mut peer.tx,
+            &[(b'S', "ERROR"), (b'C', "XX000"), (b'M', "boom")],
+        );
+        test_peer::ready(&mut peer.tx);
+        peer.flush().await;
+        let err = conn.collect_command_rows().await.unwrap_err();
+        assert_eq!(format!("{err:#}"), "result set: ERROR XX000: boom");
+        let err = conn.collect_command_rows().await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected message \"ReadyForQuery\""),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_slot_tolerates_existing_and_surfaces_other_errors() {
+        let (mut conn, mut peer) = pair();
+        let peer_side = async {
+            assert_eq!(peer.query().await, "CREATE_REPLICATION_SLOT \"s\" PHYSICAL");
+            let fields = [
+                "slot_name",
+                "consistent_point",
+                "snapshot_name",
+                "output_plugin",
+            ];
+            peer.reply_rows(&fields, &[&[Some("s"), Some("0/0"), None, None]])
+                .await;
+            peer.query().await;
+            peer.reply_error("42710", "replication slot \"s\" already exists")
+                .await;
+            peer.query().await;
+            test_peer::error(&mut peer.tx, &[(b'M', "no code"), (b'D', "detail")]);
+            test_peer::ready(&mut peer.tx);
+            peer.flush().await;
+        };
+        let client = async {
+            conn.create_physical_replication_slot("s").await.unwrap();
+            conn.create_physical_replication_slot("s").await.unwrap();
+            conn.create_physical_replication_slot("s")
+                .await
+                .unwrap_err()
+        };
+        let (err, ()) = tokio::join!(client, peer_side);
+        assert_eq!(format!("{err:#}"), "CREATE_REPLICATION_SLOT s:  : no code");
+    }
+
+    #[tokio::test]
+    async fn timeline_history_defaults_name_and_surfaces_errors() {
+        let (mut conn, mut peer) = pair();
+        let peer_side = async {
+            assert_eq!(peer.query().await, "TIMELINE_HISTORY 10");
+            peer.reply_rows(&["filename", "content"], &[&[None, Some("1\t0/1\t")]])
+                .await;
+            peer.query().await;
+            peer.reply_error("XX000", "read failed").await;
+        };
+        let client = async {
+            let got = conn.timeline_history(10).await.unwrap();
+            assert_eq!(got, Some(("0000000A.history".into(), b"1\t0/1\t".to_vec())));
+            conn.timeline_history(10).await.unwrap_err()
+        };
+        let (err, ()) = tokio::join!(client, peer_side);
+        assert!(
+            format!("{err:#}").contains("TIMELINE_HISTORY 10: ERROR XX000"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn end_copy_drains_to_ready_or_errors() {
+        let (mut conn, mut peer) = pair();
+        let peer_side = async {
+            assert_eq!(peer.read().await.0, b'c');
+            test_peer::command_complete(&mut peer.tx, "START_REPLICATION");
+            test_peer::ready(&mut peer.tx);
+            peer.flush().await;
+            assert_eq!(peer.read().await.0, b'c');
+            peer.reply_error("XX000", "copy broke").await;
+        };
+        let client = async {
+            conn.end_copy().await.unwrap();
+            conn.end_copy().await.unwrap_err()
+        };
+        let (err, ()) = tokio::join!(client, peer_side);
+        assert_eq!(format!("{err:#}"), "end copy: ERROR XX000: copy broke");
+    }
+
+    #[tokio::test]
+    async fn recv_and_copy_both_open_report_hangup() {
+        let (mut conn, peer) = pair();
+        drop(peer);
+        let err = conn.recv_message().await.err().unwrap();
+        assert!(
+            format!("{err:#}").contains("closed unexpectedly"),
+            "{err:#}"
+        );
+        let err = conn.expect_copy_both_open().await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("during START_REPLICATION"),
+            "{err:#}"
+        );
+
+        // header arrives, body never does
+        let (mut conn, mut peer) = pair();
+        peer.tx.extend_from_slice(&[b'W', 0, 0, 0, 7]);
+        peer.flush().await;
+        drop(peer);
+        let err = conn.expect_copy_both_open().await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("inside CopyBothResponse"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_both_open_reads_split_frame_and_rejects_strays() {
+        // 5-byte pipe forces the 8-byte CopyBothResponse across two reads
+        let (client, server) = tokio::io::duplex(5);
+        let mut conn = ReplicationConn::from_test_socket(client);
+        let mut peer = Peer::new(server);
+        test_peer::copy_both_response(&mut peer.tx);
+        let (opened, ()) = tokio::join!(conn.expect_copy_both_open(), peer.flush());
+        opened.unwrap();
+        test_peer::command_complete(&mut peer.tx, "SELECT");
+        let (res, ()) = tokio::join!(conn.expect_copy_both_open(), peer.flush());
+        let err = res.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected message \"CommandComplete\""),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_into_full_socket_bails() {
+        let full = std::io::Cursor::new(Box::<[u8]>::default());
+        let mut conn = ReplicationConn::from_test_socket(tokio::io::join(tokio::io::empty(), full));
+        let err = conn.send_query("SELECT 1").await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("closed while sending"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sasl_rejects_unexpected_message() {
+        let cfg = test_cfg(Some("pw"));
+        let (mut conn, mut peer) = pair();
+        peer.tx.extend_from_slice(&auth_sasl(&["SCRAM-SHA-256"]));
+        peer.flush().await;
+        let peer_side = async {
+            assert_eq!(peer.read().await.0, b'p');
+            test_peer::ready(&mut peer.tx);
+            peer.flush().await;
+        };
+        let (res, ()) = tokio::join!(conn.do_auth(&cfg), peer_side);
+        let err = res.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected SCRAM message"),
+            "{err:#}"
+        );
+    }
+
     // ── Minimal SCRAM-SHA-256 server (RFC 5802) for the auth peer ─────────────
 
     const SCRAM_ITERS: u32 = 4096;
     const SCRAM_SALT: &[u8] = b"0123456789abcdef";
-
-    /// Takes `chunk` bytes per write and parks once between writes, so a
-    /// multi-chunk frame always has a cancellation point mid-flight
-    struct ChokedSink {
-        wire: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-        chunk: usize,
-        park: bool,
-    }
-
-    impl tokio::io::AsyncWrite for ChokedSink {
-        fn poll_write(
-            self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-            buf: &[u8],
-        ) -> std::task::Poll<std::io::Result<usize>> {
-            let me = self.get_mut();
-            if me.park {
-                me.park = false;
-                cx.waker().wake_by_ref();
-                return std::task::Poll::Pending;
-            }
-            let n = buf.len().min(me.chunk);
-            me.wire.lock().unwrap().extend_from_slice(&buf[..n]);
-            me.park = true;
-            std::task::Poll::Ready(Ok(n))
-        }
-
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-    }
-
-    impl tokio::io::AsyncRead for ChokedSink {
-        fn poll_read(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-            _buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Pending
-        }
-    }
 
     /// A status update raced against a timer and dropped after one chunk
     /// must continue from that chunk, not restart the frame
@@ -1087,19 +1325,9 @@ mod tests {
     async fn cancelled_flush_resumes_mid_frame() {
         use std::future::Future as _;
 
-        let wire = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut conn = ReplicationConn {
-            socket: Box::new(ChokedSink {
-                wire: wire.clone(),
-                chunk: 4,
-                park: false,
-            }),
-            rx: BytesMut::new(),
-            tx: BytesMut::new(),
-            server_params: Vec::new(),
-            tls: false,
-            unread_queries: 0,
-        };
+        // 4-byte pipe: a write takes one chunk, the next parks until drained
+        let (sock, mut wire) = tokio::io::duplex(4);
+        let mut conn = ReplicationConn::from_test_socket(sock);
         let payload: &[u8] = b"status-update";
         let mut expect = BytesMut::new();
         frontend::CopyData::new(payload).unwrap().write(&mut expect);
@@ -1109,13 +1337,20 @@ mod tests {
         assert!(send.as_mut().poll(&mut cx).is_pending());
         drop(send);
         assert_eq!(
-            wire.lock().unwrap().len(),
-            4,
+            conn.tx.len(),
+            expect.len() - 4,
             "one chunk went out before the drop"
         );
 
-        conn.flush().await.unwrap();
-        assert_eq!(wire.lock().unwrap().as_slice(), &expect[..]);
+        let mut got = vec![0u8; expect.len()];
+        let (flushed, read) = tokio::join!(conn.flush(), wire.read_exact(&mut got));
+        flushed.unwrap();
+        read.unwrap();
+        assert_eq!(
+            got,
+            &expect[..],
+            "frame resumes after the chunk already sent"
+        );
     }
 
     fn b64_encode(b: &[u8]) -> String {
@@ -1239,7 +1474,10 @@ aVYrh1z7RHHJfdJ1VkUXYWVDsS2hRANCAAQusN3YkjKgGK2v0vxGR2L+O3ycRHIc\n\
 
     /// SSLRequest -> 'S' -> rustls accept -> startup -> AuthenticationOk,
     /// server_version, ReadyForQuery. Returns whether the handshake completed
-    async fn tls_backend(listener: TcpListener) -> bool {
+    async fn tls_backend(
+        listener: TcpListener,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> bool {
         use rustls::pki_types::pem::PemObject;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -1247,7 +1485,7 @@ aVYrh1z7RHHJfdJ1VkUXYWVDsS2hRANCAAQusN3YkjKgGK2v0vxGR2L+O3ycRHIc\n\
         let key = PrivateKeyDer::from_pem_slice(TLS_LEAF_KEY.as_bytes()).unwrap();
         let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(versions)
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(certs, key)
@@ -1279,10 +1517,18 @@ aVYrh1z7RHHJfdJ1VkUXYWVDsS2hRANCAAQusN3YkjKgGK2v0vxGR2L+O3ycRHIc\n\
     /// Connect to a local TLS backend at 127.0.0.1 with `sslmode`, the test
     /// CA as root, and `name` as the server-name override
     async fn connect_tls(sslmode: SslMode, name: Option<&str>) -> (Result<ReplicationConn>, bool) {
+        connect_tls_versions(sslmode, name, rustls::DEFAULT_VERSIONS).await
+    }
+
+    async fn connect_tls_versions(
+        sslmode: SslMode,
+        name: Option<&str>,
+        versions: &'static [&'static rustls::SupportedProtocolVersion],
+    ) -> (Result<ReplicationConn>, bool) {
         let ca = tls_ca_file();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let backend = tokio::spawn(tls_backend(listener));
+        let backend = tokio::spawn(tls_backend(listener, versions));
         let cfg = PgConfig {
             port,
             sslmode,
@@ -1295,6 +1541,33 @@ aVYrh1z7RHHJfdJ1VkUXYWVDsS2hRANCAAQusN3YkjKgGK2v0vxGR2L+O3ycRHIc\n\
         };
         let res = ReplicationConn::connect_with(&cfg, true).await;
         (res, backend.await.unwrap())
+    }
+
+    /// Defaults apply without PGPORT/PGUSER/USER. When the harness sets any of
+    /// them the test reruns itself with them removed
+    #[test]
+    fn resolve_defaults_without_pg_env() {
+        const KEYS: [&str; 3] = ["PGPORT", "PGUSER", "USER"];
+        if KEYS.iter().any(|k| std::env::var_os(k).is_some()) {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args([
+                "--exact",
+                "pg::replication::conn::tests::resolve_defaults_without_pg_env",
+            ]);
+            for k in KEYS {
+                child.env_remove(k);
+            }
+            child.stdout(std::process::Stdio::null());
+            assert!(child.status().unwrap().success(), "rerun without PG env");
+            return;
+        }
+        let err = PgConfig::resolve(&Vars::default()).unwrap_err();
+        assert_eq!(err.to_string(), "PGUSER not set");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("walg.env");
+        std::fs::write(&path, "PGUSER=u\n").unwrap();
+        let cfg = PgConfig::resolve(&Vars::load(&path).unwrap()).unwrap();
+        assert_eq!((cfg.port, cfg.user.as_str()), (5432, "u"));
     }
 
     #[test]
@@ -1341,6 +1614,17 @@ aVYrh1z7RHHJfdJ1VkUXYWVDsS2hRANCAAQusN3YkjKgGK2v0vxGR2L+O3ycRHIc\n\
             let conn = res.unwrap_or_else(|e| panic!("verify-ca with {name:?}: {e:#}"));
             assert!(conn.tls);
             assert!(handshook);
+        }
+    }
+
+    /// TLS 1.2 handshakes route signature checks through each verifier's tls12 hook
+    #[tokio::test]
+    async fn tls12_server_verifies_for_unverified_and_ca_modes() {
+        static TLS12: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+        for mode in [SslMode::Prefer, SslMode::VerifyCa] {
+            let (res, handshook) = connect_tls_versions(mode, None, TLS12).await;
+            let conn = res.unwrap_or_else(|e| panic!("{mode:?} over TLS 1.2: {e:#}"));
+            assert!(conn.tls && handshook);
         }
     }
 }

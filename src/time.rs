@@ -437,4 +437,26 @@ mod tests {
             assert_eq!(Timestamp::from(SystemTime::from(t)), t, "{secs}.{nanos}");
         }
     }
+
+    #[test]
+    fn debug_error_display_and_write_failure() {
+        struct Full;
+        impl fmt::Write for Full {
+            fn write_str(&mut self, _: &str) -> fmt::Result {
+                Err(fmt::Error)
+            }
+        }
+        let t = Timestamp::from_unix(0, 0);
+        assert_eq!(format!("{t:?}"), "1970-01-01T00:00:00Z");
+        assert!(fmt::write(&mut Full, format_args!("{t}")).is_err());
+        assert_eq!(ParseError.to_string(), "not an RFC 3339 timestamp");
+        for bad in [
+            "20x6-01-01T00:00:00Z",
+            "2026-01-01X00:00:00Z",
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:00+24:00",
+        ] {
+            assert!(bad.parse::<Timestamp>().is_err(), "{bad}");
+        }
+    }
 }

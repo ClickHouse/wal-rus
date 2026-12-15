@@ -34,6 +34,8 @@ pub mod show;
 pub mod tar_streamer;
 #[cfg(feature = "backup")]
 pub mod tarball;
+#[cfg(all(test, feature = "backup"))]
+mod test_pg;
 pub mod wal_delta;
 
 pub const SENTINEL_SUFFIX: &str = "_backup_stop_sentinel.json";
@@ -495,7 +497,10 @@ impl Default for BackupSentinelDtoV2 {
 #[cfg(test)]
 pub(crate) mod test_fixtures {
     use super::*;
-    use crate::storage::{AsyncReader, DynStorage, fs::FsStorage};
+    use crate::storage::{
+        AsyncReader, CopySource, DynStorage, ObjectStream, Result as StorageResult, StorageError,
+        fs::FsStorage,
+    };
     use std::sync::Arc;
 
     pub(crate) fn fs_store(dir: &std::path::Path) -> DynStorage {
@@ -536,6 +541,142 @@ pub(crate) mod test_fixtures {
     /// 16 MiB-aligned start LSN for segment `seg_no` on log 0
     pub(crate) fn lsn_for_seg(seg_no: u64) -> u64 {
         seg_no * 16 * 1024 * 1024
+    }
+
+    /// 8 KiB WAL page holding one heap record that references a single block
+    /// (`base/16384/16385` block `block`), rest zero-padded. No FPI, no
+    /// cross-page tail, so a per-segment parser sees exactly one in-segment
+    /// record and leaves no trailing head
+    #[cfg(feature = "backup")]
+    pub(crate) fn one_record_segment(block: u32) -> Vec<u8> {
+        use crate::pg::walparser::{
+            RmId, WAL_PAGE_SIZE, X_LOG_RECORD_HEADER_SIZE, XLP_LONG_HEADER, XLP_PAGE_MAGIC_PG15,
+        };
+        let mut body = Vec::new();
+        body.push(0u8); // block id 0
+        body.push(0u8); // fork_flags: no data, no image
+        body.extend_from_slice(&0u16.to_le_bytes()); // data_length
+        body.extend_from_slice(&1663u32.to_le_bytes()); // spc
+        body.extend_from_slice(&16384u32.to_le_bytes()); // db
+        body.extend_from_slice(&16385u32.to_le_bytes()); // rel
+        body.extend_from_slice(&block.to_le_bytes());
+
+        let total = X_LOG_RECORD_HEADER_SIZE + body.len();
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&(total as u32).to_le_bytes()); // total_record_length
+        rec.extend_from_slice(&0u32.to_le_bytes()); // xact
+        rec.extend_from_slice(&0u64.to_le_bytes()); // prev
+        rec.push(0u8); // info
+        rec.push(RmId::Heap as u8); // rmid
+        rec.push(0u8); // pad
+        rec.push(0u8); // pad
+        rec.extend_from_slice(&0u32.to_le_bytes()); // crc
+        rec.extend_from_slice(&body);
+
+        let mut page = Vec::with_capacity(WAL_PAGE_SIZE as usize);
+        page.extend_from_slice(&XLP_PAGE_MAGIC_PG15.to_le_bytes());
+        page.extend_from_slice(&XLP_LONG_HEADER.to_le_bytes());
+        page.extend_from_slice(&1u32.to_le_bytes()); // timeline
+        page.extend_from_slice(&0u64.to_le_bytes()); // page_address
+        page.extend_from_slice(&0u32.to_le_bytes()); // remaining_data_len
+        page.extend_from_slice(&12345u64.to_le_bytes()); // sysid
+        page.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes()); // seg_size
+        page.extend_from_slice(&8192u32.to_le_bytes()); // xlog_block_size
+        page.extend_from_slice(&[0u8; 4]); // align 36 → 40
+        page.extend_from_slice(&rec);
+        page.resize(WAL_PAGE_SIZE as usize, 0);
+        page
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Op {
+        Put,
+        Get,
+        Exists,
+        List,
+        /// `list` opens, then yields an error after inner items
+        ListItem,
+        Delete,
+        /// `copy_source` reports no server-side copy support
+        CopySource,
+        CopyWithin,
+    }
+
+    /// Wrap `inner` and inject errors where `fail(op, key)` returns true.
+    pub(crate) struct FaultStore {
+        pub inner: DynStorage,
+        pub fail: fn(Op, &str) -> bool,
+    }
+
+    pub(crate) fn fault_store(inner: DynStorage, fail: fn(Op, &str) -> bool) -> DynStorage {
+        Arc::new(FaultStore { inner, fail })
+    }
+
+    fn fault(op: Op, key: &str) -> StorageError {
+        StorageError::Transport(format!("injected {op:?} {key}"))
+    }
+
+    #[async_trait::async_trait]
+    impl crate::storage::Storage for FaultStore {
+        fn describe(&self) -> String {
+            format!("fault({})", self.inner.describe())
+        }
+        async fn put(&self, key: &str, body: AsyncReader, hint: Option<u64>) -> StorageResult<()> {
+            if (self.fail)(Op::Put, key) {
+                return Err(fault(Op::Put, key));
+            }
+            self.inner.put(key, body, hint).await
+        }
+        async fn get(&self, key: &str) -> StorageResult<AsyncReader> {
+            if (self.fail)(Op::Get, key) {
+                return Err(fault(Op::Get, key));
+            }
+            self.inner.get(key).await
+        }
+        async fn exists(&self, key: &str) -> StorageResult<bool> {
+            if (self.fail)(Op::Exists, key) {
+                return Err(fault(Op::Exists, key));
+            }
+            self.inner.exists(key).await
+        }
+        async fn list(&self, prefix: &str) -> StorageResult<ObjectStream> {
+            if (self.fail)(Op::List, prefix) {
+                return Err(fault(Op::List, prefix));
+            }
+            let inner = self.inner.list(prefix).await?;
+            if !(self.fail)(Op::ListItem, prefix) {
+                return Ok(inner);
+            }
+            let tail = futures::stream::once(std::future::ready(Err(fault(Op::ListItem, prefix))));
+            Ok(Box::pin(futures::StreamExt::chain(inner, tail)))
+        }
+        async fn delete(&self, key: &str) -> StorageResult<()> {
+            if (self.fail)(Op::Delete, key) {
+                return Err(fault(Op::Delete, key));
+            }
+            self.inner.delete(key).await
+        }
+        fn copy_source(&self, key: &str) -> Option<CopySource> {
+            if (self.fail)(Op::CopySource, key) {
+                return None;
+            }
+            self.inner.copy_source(key)
+        }
+        async fn copy_within(&self, src: &CopySource, dst_key: &str) -> StorageResult<()> {
+            if (self.fail)(Op::CopyWithin, dst_key) {
+                return Err(fault(Op::CopyWithin, dst_key));
+            }
+            self.inner.copy_within(src, dst_key).await
+        }
+    }
+
+    /// Evaluate log arguments without writing logs. Register two dispatches
+    /// because with one, tracing-core uses the first thread's interest.
+    pub(crate) fn trace_all() {
+        static ALL: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+        ALL.get_or_init(|| {
+            [(); 2].map(|()| tracing::Dispatch::new(tracing_subscriber::registry()))
+        });
     }
 }
 
@@ -784,5 +925,40 @@ mod tests {
         assert!(j.contains("\"Hostname\":\"h\""));
         // and the embedded V1 fields
         assert!(j.contains("\"PgVersion\":160003"));
+    }
+
+    #[test]
+    fn strip_leftmost_rejects_bare_sentinel_suffix() {
+        let key = format!(
+            "{}/_backup_stop_sentinel.json",
+            crate::pg::BASEBACKUP_FOLDER
+        );
+        assert_eq!(strip_leftmost_backup_name(&key), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_latest_without_backups_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = test_fixtures::fs_store(dir.path());
+        let err = resolve_name(&s, LATEST).await.unwrap_err();
+        assert!(err.to_string().contains("no backups found"), "{err:#}");
+    }
+
+    #[test]
+    fn tablespace_spec_add_dedups_and_lenient_decode() {
+        let mut spec = TablespaceSpec::new("/d");
+        spec.add(16384, "/a");
+        spec.add(16384, "/b");
+        assert_eq!(spec.tablespace_names, ["16384"]);
+        assert_eq!(spec.locations["16384"].location, "/b");
+
+        let err = serde_json::from_str::<TablespaceSpec>("{}").unwrap_err();
+        assert!(err.to_string().contains("base_prefix"), "{err}");
+        let bare: TablespaceSpec = serde_json::from_str(r#"{"base_prefix":"/d"}"#).unwrap();
+        assert!(bare.is_empty());
+        let unlocated: TablespaceSpec =
+            serde_json::from_str(r#"{"base_prefix":"/d","tablespaces":["1"]}"#).unwrap();
+        assert_eq!(unlocated.tablespace_names, ["1"]);
+        assert!(unlocated.locations.is_empty());
     }
 }

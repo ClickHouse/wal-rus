@@ -47,12 +47,6 @@ pub enum ServerError {
     Unsupported(String),
 }
 
-impl From<anyhow::Error> for ServerError {
-    fn from(e: anyhow::Error) -> Self {
-        ServerError::Protocol(format!("{e:#}"))
-    }
-}
-
 /// A branch this server has finished: PG's `sendTimeLineValidUpto` and
 /// `sendTimeLineNextTLI` for one historic timeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,9 +173,6 @@ async fn flush_tx<S: AsyncWrite + Unpin>(
     sock: &mut S,
     tx: &mut BytesMut,
 ) -> Result<(), ServerError> {
-    if tx.is_empty() {
-        return Ok(());
-    }
     sock.write_all(tx).await?;
     tx.clear();
     Ok(())
@@ -927,9 +918,7 @@ mod tests {
                 client.read_exact(&mut len_buf).await.unwrap();
                 let len = u32::from_be_bytes(len_buf) as usize;
                 let mut body = vec![0u8; len - 4];
-                if !body.is_empty() {
-                    client.read_exact(&mut body).await.unwrap();
-                }
+                client.read_exact(&mut body).await.unwrap();
                 if tag[0] == b'Z' {
                     break;
                 }
@@ -945,9 +934,7 @@ mod tests {
                 client.read_exact(&mut len_buf).await.unwrap();
                 let len = u32::from_be_bytes(len_buf) as usize;
                 let mut body = vec![0u8; len - 4];
-                if !body.is_empty() {
-                    client.read_exact(&mut body).await.unwrap();
-                }
+                client.read_exact(&mut body).await.unwrap();
                 if tag[0] == b'Z' {
                     break;
                 }
@@ -1171,6 +1158,71 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_startup_rejects_non_utf8_key_and_value() {
+        for (body, needle) in [
+            (&b"\xff\0v\0\0"[..], "key not utf8"),
+            (&b"user\0\xff\0\0"[..], "value not utf8"),
+        ] {
+            let mut raw = std::io::Cursor::new(build_startup_raw(196608, body));
+            let err = read_startup(&mut tokio::io::join(&mut raw, tokio::io::sink()))
+                .await
+                .unwrap_err();
+            assert!(format!("{err}").contains(needle), "{err}");
+        }
+    }
+
+    /// Feed `wire` to `read_typed_message` in `chunk`-byte reads, then EOF
+    async fn read_typed_from(wire: &[u8], chunk: usize) -> Result<TypedMessage, ServerError> {
+        let (mut client, mut server) = tokio::io::duplex(chunk);
+        let wire = wire.to_vec();
+        let writer = tokio::spawn(async move { client.write_all(&wire).await.unwrap() });
+        let res = read_typed_message(&mut server, &mut BytesMut::new()).await;
+        writer.await.unwrap();
+        res
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_typed_message_framing_errors() {
+        let err = read_typed_from(b"Q\0", 8).await.unwrap_err();
+        assert!(
+            format!("{err}").contains("eof reading message header"),
+            "{err}"
+        );
+        let err = read_typed_from(b"Q\0\0\0\x03", 8).await.unwrap_err();
+        assert!(format!("{err}").contains("length 3 < 4"), "{err}");
+        // body arrives over several reads before the peer hangs up
+        let err = read_typed_from(b"Q\0\0\0\x10abcdefgh", 6)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("eof inside message body"),
+            "{err}"
+        );
+        let msg = read_typed_from(b"Q\0\0\0\x08abcd", 6).await.unwrap();
+        assert_eq!((msg.kind, &msg.body[..]), (b'Q', &b"abcd"[..]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn serve_until_start_rejects_non_query_messages() {
+        let identity = Identity::default();
+        for (wire, needle) in [
+            (&b"X\0\0\0\x04"[..], "client closed during startup"),
+            (&b"P\0\0\0\x04"[..], "unexpected startup message tag 'P'"),
+        ] {
+            let mut sock = tokio::io::join(wire, tokio::io::sink());
+            let err = serve_until_start(
+                &mut sock,
+                &mut BytesMut::new(),
+                &mut BytesMut::new(),
+                &identity,
+            )
+            .await
+            .unwrap_err();
+            assert!(format!("{err}").contains(needle), "{err}");
+        }
+    }
+
     #[test]
     fn parse_simple_query_arms() {
         assert_eq!(
@@ -1179,6 +1231,21 @@ mod tests {
         );
         assert!(parse_simple_query(b"no-nul").is_err());
         assert!(parse_simple_query(&[0xff, 0xfe, 0x00]).is_err());
+    }
+
+    #[test]
+    fn parse_timeline_history_arms() {
+        assert_eq!(parse_timeline_history("TIMELINE_HISTORY 3;").unwrap(), 3);
+        let err = parse_timeline_history("TIMELINE_HISTORY").unwrap_err();
+        assert!(format!("{err}").contains("requires a timeline"), "{err}");
+        let err = parse_timeline_history("TIMELINE_HISTORY x").unwrap_err();
+        assert!(format!("{err}").contains("parse timeline"), "{err}");
+    }
+
+    #[test]
+    fn parse_start_replication_without_physical_keyword() {
+        let s = parse_start_replication("START_REPLICATION 0/10 TIMELINE 3").unwrap();
+        assert_eq!((s.start_lsn, s.timeline), (0x10, 3));
     }
 
     #[test]
@@ -1401,6 +1468,21 @@ mod tests {
         let start = res.unwrap().expect("CopyBoth opens");
         assert_eq!(buf[0], b'W');
         assert_eq!(start.ends_at, None);
+    }
+
+    /// Anything but `CopyDone` from the client ends the handover with an error
+    #[tokio::test(flavor = "current_thread")]
+    async fn end_timeline_rejects_client_abort() {
+        let switch = forked_identity().switches[0];
+        for (reply, needle) in [
+            (&b"f\0\0\0\x04"[..], "client sent CopyFail"),
+            (&b"X\0\0\0\x04"[..], "client sent Terminate before CopyDone"),
+            (&b""[..], "client closed before CopyDone"),
+        ] {
+            let mut conn = WalSenderConn::new(tokio::io::join(reply, tokio::io::sink()));
+            let err = conn.end_timeline(switch).await.unwrap_err();
+            assert!(format!("{err}").contains(needle), "{err}");
+        }
     }
 
     /// `end_timeline` answers the client's `CopyDone`, drops the standby status

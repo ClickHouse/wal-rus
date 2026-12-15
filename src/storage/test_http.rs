@@ -79,9 +79,7 @@ where
     let handler = Arc::new(handler);
     tokio::spawn(async move {
         loop {
-            let Ok((sock, _)) = listener.accept().await else {
-                break;
-            };
+            let (sock, _) = listener.accept().await.unwrap();
             let handler = handler.clone();
             let svc = service_fn(move |req| {
                 let handler = handler.clone();
@@ -150,6 +148,25 @@ pub(crate) fn pct_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Send raw responses that hyper cannot build, such as a body shorter than
+/// `Content-Length`. Close each connection after sending.
+pub(crate) async fn serve_raw(raw: &'static [u8]) -> String {
+    use tokio::io::AsyncWriteExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(sock.read_u8().await.unwrap());
+            }
+            sock.write_all(raw).await.unwrap();
+        }
+    });
+    format!("http://{addr}")
+}
+
 /// In-memory AsyncReader over `bytes`
 pub(crate) fn reader(bytes: &[u8]) -> AsyncReader {
     Box::pin(std::io::Cursor::new(bytes.to_vec()))
@@ -176,4 +193,12 @@ pub(crate) async fn drain_keys(s: &dyn Storage, prefix: &str) -> Vec<String> {
 /// multipart part loop
 pub(crate) fn payload(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i % 251) as u8).collect()
+}
+
+#[test]
+fn parse_query_splits_flags_and_pairs() {
+    assert_eq!(
+        parse_query("uploads&a=%2F"),
+        [("uploads".into(), String::new()), ("a".into(), "/".into())]
+    );
 }

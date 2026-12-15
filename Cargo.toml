@@ -19,7 +19,7 @@ name = "walrus"
 path = "src/lib.rs"
 
 [dependencies]
-pg-walparser = { version = "0.2.0", path = "walparser" }
+pg-walparser = { version = "0.3.0", path = "walparser" }
 tokio = { version = "1", features = ["rt", "macros", "fs", "io-util", "io-std", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io", "io-util"], optional = true }
 futures = "0.3"
@@ -68,12 +68,13 @@ roaring = { version = "0.12", optional = true }
 crc32c = { version = "0.6", optional = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "process", "test-util"] }
 tempfile = "3"
 tar = "0.4"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
 
 # Integration tests that exercise optional features. Skipped (not failed) when
 # a required feature is off

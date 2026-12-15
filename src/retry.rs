@@ -102,6 +102,7 @@ mod tests {
 
     #[tokio::test]
     async fn retries_until_success() {
+        crate::pg::backup::test_fixtures::trace_all();
         let policy = RetryPolicy {
             max_attempts: 4,
             base_delay: Duration::from_millis(1),
@@ -192,5 +193,14 @@ mod tests {
             jitter: true,
         };
         assert_eq!(policy.backoff(1), Duration::ZERO);
+    }
+
+    #[test]
+    fn resolve_reads_retry_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("c.env");
+        std::fs::write(&env, "WALG_DOWNLOAD_FILE_RETRIES=3\n").unwrap();
+        let vars = crate::config::Vars::load(&env).unwrap();
+        assert_eq!(RetryPolicy::resolve(&vars).max_attempts, 3);
     }
 }

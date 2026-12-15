@@ -43,7 +43,7 @@ pub const BKP_BLOCK_FORK_MASK: u8 = 0x0F;
 pub const _BKP_BLOCK_FLAG_MASK: u8 = 0xF0;
 pub const BKP_BLOCK_HAS_IMAGE: u8 = 0x10;
 pub const BKP_BLOCK_HAS_DATA: u8 = 0x20;
-pub const BKP_BLOCK_WILL_INIT: u8 = 0x40;
+pub const _BKP_BLOCK_WILL_INIT: u8 = 0x40;
 pub const BKP_BLOCK_SAME_REL: u8 = 0x80;
 
 pub const BKP_IMAGE_HAS_HOLE: u8 = 0x01;
@@ -284,9 +284,6 @@ impl XLogRecordBlockHeader {
     pub fn has_data(&self) -> bool {
         self.fork_flags & BKP_BLOCK_HAS_DATA != 0
     }
-    pub fn will_init(&self) -> bool {
-        self.fork_flags & BKP_BLOCK_WILL_INIT != 0
-    }
     pub fn has_same_rel(&self) -> bool {
         self.fork_flags & BKP_BLOCK_SAME_REL != 0
     }
@@ -396,7 +393,6 @@ mod tests {
         h.fork_flags = BKP_BLOCK_HAS_IMAGE | BKP_BLOCK_SAME_REL | 0x03; // forknum 3
         assert!(h.has_image());
         assert!(!h.has_data());
-        assert!(!h.will_init());
         assert!(h.has_same_rel());
         assert_eq!(h.fork_num(), 3);
     }

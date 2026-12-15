@@ -86,7 +86,6 @@ pub fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
     }
     let mut rest = t;
     let mut total = Duration::ZERO;
-    let mut saw_unit = false;
     while !rest.is_empty() {
         let num_end = rest
             .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -112,11 +111,7 @@ pub fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
             other => return Err(format!("invalid duration {s:?}: unknown unit {other:?}")),
         };
         total += Duration::from_nanos((value * scale_ns) as u64);
-        saw_unit = true;
         rest = &rest[unit_end..];
-    }
-    if !saw_unit {
-        return Err(format!("invalid duration {s:?}"));
     }
     Ok(total)
 }
@@ -216,7 +211,7 @@ mod tests {
         assert_eq!(parse_duration("1.5h").unwrap(), Duration::from_secs(5400));
         assert_eq!(parse_duration("500us").unwrap(), Duration::from_micros(500));
         assert_eq!(parse_duration("100ns").unwrap(), Duration::from_nanos(100));
-        for bad in ["", "abc", "10", "5sec", "-5s", "s", "1x"] {
+        for bad in ["", "abc", "10", "5sec", "-5s", "s", "1x", "1.2.3s"] {
             assert!(parse_duration(bad).is_err(), "{bad:?} should not parse");
         }
     }
@@ -234,6 +229,7 @@ mod tests {
         assert_eq!(unquote(r#""a\"b""#), "a\"b");
         assert_eq!(unquote(r#""a\$b""#), r"a\$b"); // \$ preserved
         assert_eq!(unquote(r#""plain""#), "plain"); // no escapes: borrows
+        assert_eq!(unquote(r#""a\""#), r"a\"); // trailing backslash kept
     }
 
     #[test]
@@ -255,6 +251,7 @@ mod tests {
     #[test]
     fn dotenv_rejects_malformed_line() {
         assert!(parse_dotenv("OK=1\nnot_a_pair\n", Path::new("t.env")).is_err());
+        assert!(parse_dotenv(" =v\n", Path::new("t.env")).is_err());
     }
 
     #[test]
@@ -268,6 +265,9 @@ mod tests {
         assert_eq!(v["WALG_THREADS"], "4");
         assert_eq!(v["WALG_USE_WAL_DELTA"], "true");
         assert!(parse_json(r#"{"A":{"nested":1}}"#, Path::new("t.json")).is_err());
+        assert!(parse_json("{", Path::new("t.json")).is_err());
+        let v = parse_json(r#"{"A":null}"#, Path::new("t.json")).unwrap();
+        assert!(v.is_empty());
     }
 
     #[test]
@@ -295,5 +295,22 @@ mod tests {
         assert_eq!(vars.int("MISSING", 3).unwrap(), 3);
         assert!(vars.bool("B", false).unwrap());
         assert!(!vars.bool("MISSING", false).unwrap());
+    }
+
+    #[test]
+    fn load_picks_parser_by_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = dir.path().join("c.json");
+        std::fs::write(&json, r#"{"WALRUS_VARS_TEST_T":"90s"}"#).unwrap();
+        let v = Vars::load(&json).unwrap();
+        let t = v.duration("WALRUS_VARS_TEST_T", Duration::ZERO).unwrap();
+        assert_eq!(t, Duration::from_secs(90));
+        let d = v.duration("WALRUS_VARS_TEST_MISSING", Duration::from_secs(1));
+        assert_eq!(d.unwrap(), Duration::from_secs(1));
+        let env = dir.path().join("c.env");
+        std::fs::write(&env, "WALRUS_VARS_TEST_T=soon\n").unwrap();
+        let v = Vars::load(&env).unwrap();
+        assert!(v.duration("WALRUS_VARS_TEST_T", Duration::ZERO).is_err());
+        assert!(Vars::load(&dir.path().join("missing")).is_err());
     }
 }

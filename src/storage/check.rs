@@ -55,8 +55,8 @@ mod tests {
     use super::{read, write};
     use crate::storage::fs::FsStorage;
     use crate::storage::{
-        AsyncReader, DynStorage, ObjectMeta, ObjectStream, Result as StorageResult, Storage,
-        StorageError,
+        AsyncReader, CopySource, DynStorage, ObjectMeta, ObjectStream, Result as StorageResult,
+        Storage, StorageError,
     };
     use async_trait::async_trait;
     use futures::{StreamExt, stream};
@@ -205,5 +205,25 @@ mod tests {
             ..Default::default()
         });
         write(&s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_finds_named_object_through_trait_defaults() {
+        let m = Mock {
+            existing: HashSet::from(["k".to_string()]),
+            ..Default::default()
+        };
+        assert_eq!(m.describe(), "mock");
+        assert!(m.copy_source("k").is_none());
+        let src = CopySource {
+            backend: "fs".into(),
+            bucket: String::new(),
+            key: "k".into(),
+        };
+        let copied = m.copy_within(&src, "k").await;
+        assert!(matches!(copied, Err(StorageError::Unimplemented(_))));
+        assert!(matches!(m.get("k").await, Err(StorageError::NotFound(_))));
+        let s: DynStorage = Arc::new(m);
+        read(&s, &["k".into()]).await.unwrap();
     }
 }

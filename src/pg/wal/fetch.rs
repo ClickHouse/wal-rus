@@ -40,9 +40,12 @@ pub async fn handle(
     dst: &Path,
     prefetch: Prefetch,
 ) -> Result<()> {
+    let pg_wal = dst
+        .parent()
+        .context("wal-fetch destination has no parent")?;
     let history = is_history_filename(name);
     if !history && try_promote_prefetched(name, dst, settings.prefetch_dir.as_deref()).await? {
-        trigger_prefetch(settings, &storage, name, dst, prefetch);
+        trigger_prefetch(settings, &storage, name, pg_wal, prefetch);
         return Ok(());
     }
     let preferred = if history {
@@ -55,9 +58,7 @@ pub async fn handle(
 
     // tmp + atomic rename so PG never observes a partial segment at `dst`
     let tmp = tmp_path(dst);
-    if let Some(parent) = tmp.parent() {
-        fs::create_dir_all(parent).await?;
-    }
+    fs::create_dir_all(pg_wal).await?;
     let mut out = fs::File::create(&tmp)
         .await
         .with_context(|| format!("create {}", tmp.display()))?;
@@ -66,8 +67,8 @@ pub async fn handle(
     fs::rename(&tmp, dst)
         .await
         .with_context(|| format!("rename {} -> {}", tmp.display(), dst.display()))?;
-    tracing::info!(target = "wal_fetch", "fetched {key} -> {}", dst.display());
-    trigger_prefetch(settings, &storage, name, dst, prefetch);
+    tracing::info!(target: "wal_fetch", "fetched {key} -> {}", dst.display());
+    trigger_prefetch(settings, &storage, name, pg_wal, prefetch);
     Ok(())
 }
 
@@ -79,21 +80,13 @@ fn trigger_prefetch(
     settings: &Settings,
     storage: &DynStorage,
     name: &str,
-    dst: &Path,
+    pg_wal: &Path,
     mode: Prefetch,
 ) {
-    if mode == Prefetch::Off {
-        return;
-    }
     let count = settings.download_concurrency;
-    if count <= 1 || name.contains("history") || name.contains("partial") {
-        return;
-    }
-    let Some(pg_wal) = dst.parent() else {
-        return;
-    };
     match mode {
-        Prefetch::Off => unreachable!(),
+        Prefetch::Off => {}
+        _ if count <= 1 || name.contains("history") || name.contains("partial") => {}
         // Long-lived daemon: in-process so we keep the warm storage client
         Prefetch::InProcess => {
             let settings = settings.clone();
@@ -104,7 +97,7 @@ fn trigger_prefetch(
                 if let Err(e) =
                     super::prefetch::handle(&settings, storage, &name, &pg_wal, count as u32).await
                 {
-                    tracing::warn!(target = "wal_fetch", "prefetch after {name}: {e:#}");
+                    tracing::warn!(target: "wal_fetch", "prefetch after {name}: {e:#}");
                 }
             });
         }
@@ -118,20 +111,15 @@ fn trigger_prefetch(
 /// same file. Never waited on; once the parent exits, init reaps it (wal-g
 /// RegularPrefetcher via exec.Command + cmd.Start)
 fn fork_prefetch(name: &str, pg_wal: &Path, config: Option<&Path>) {
-    let exe = match std::env::current_exe() {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::warn!(target = "wal_fetch", "prefetch fork: current_exe: {e}");
-            return;
+    let spawned = std::env::current_exe().and_then(|exe| {
+        let mut cmd = std::process::Command::new(exe);
+        if let Some(config) = config {
+            cmd.arg("--config").arg(config);
         }
-    };
-    let mut cmd = std::process::Command::new(exe);
-    if let Some(config) = config {
-        cmd.arg("--config").arg(config);
-    }
-    cmd.arg("wal-prefetch").arg(name).arg(pg_wal);
-    if let Err(e) = cmd.spawn() {
-        tracing::warn!(target = "wal_fetch", "prefetch fork: {e}");
+        cmd.arg("wal-prefetch").arg(name).arg(pg_wal).spawn()
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(target: "wal_fetch", "could not start wal-prefetch: {e}");
     }
 }
 
@@ -170,15 +158,17 @@ fn tmp_path(dst: &Path) -> PathBuf {
 /// to a direct download). Returns true when `dst` was satisfied from prefetch,
 /// false to download. Any unexpected error or missing prefetch dir falls through
 async fn try_promote_prefetched(name: &str, dst: &Path, over: Option<&Path>) -> Result<bool> {
-    let Some(parent) = dst.parent() else {
-        return Ok(false);
-    };
+    let parent = dst
+        .parent()
+        .context("wal-fetch destination has no parent")?;
     let ready = super::prefetch::prefetched_path(parent, name, over);
     let running = super::prefetch::running_dir(parent, over).join(name);
 
     let mut seen = None;
     let mut stalls = 0u32;
     loop {
+        // Check running first so a rename between checks shows up as ready.
+        let running_meta = fs::metadata(&running).await;
         match fs::metadata(&ready).await {
             Ok(meta) => {
                 // wal-g validates a ready cache entry before trusting it: exact
@@ -188,15 +178,13 @@ async fn try_promote_prefetched(name: &str, dst: &Path, over: Option<&Path>) -> 
                 let seg_size = super::segment::wal_segment_size();
                 if meta.len() != seg_size {
                     tracing::warn!(
-                        target = "wal_fetch",
+                        target: "wal_fetch",
                         "prefetched {name} has wrong size {} (want {seg_size}); re-fetching",
                         meta.len()
                     );
                     return Ok(false);
                 }
-                if let Some(p) = dst.parent() {
-                    fs::create_dir_all(p).await.ok();
-                }
+                fs::create_dir_all(parent).await.ok();
                 fs::rename(&ready, dst).await.with_context(|| {
                     format!(
                         "promote prefetched {} -> {}",
@@ -206,14 +194,14 @@ async fn try_promote_prefetched(name: &str, dst: &Path, over: Option<&Path>) -> 
                 })?;
                 if let Err(e) = check_wal_file_magic(dst).await {
                     tracing::warn!(
-                        target = "wal_fetch",
+                        target: "wal_fetch",
                         "prefetched {name} failed validation: {e:#}; re-fetching"
                     );
                     let _ = fs::remove_file(dst).await;
                     return Ok(false);
                 }
                 tracing::info!(
-                    target = "wal_fetch",
+                    target: "wal_fetch",
                     "promoted prefetched {name} -> {}",
                     dst.display()
                 );
@@ -223,7 +211,7 @@ async fn try_promote_prefetched(name: &str, dst: &Path, over: Option<&Path>) -> 
             Err(e) => return Err(e).context("stat prefetched segment"),
         }
         // No ready file yet — is a prefetch downloading it right now?
-        match fs::metadata(&running).await {
+        match running_meta {
             Ok(m) => {
                 let progress = Some((m.len(), m.modified().ok()));
                 if progress != seen {
@@ -239,17 +227,8 @@ async fn try_promote_prefetched(name: &str, dst: &Path, over: Option<&Path>) -> 
                     }
                 }
             }
-            // running absent: either a cold fetch (no prefetch in flight) or a
-            // prefetcher that just published by renaming running -> ready. We
-            // sample ready and running non-atomically, so re-check ready before
-            // falling back to a download, else a prefetch completing in this
-            // window forces a redundant download
-            Err(_) => {
-                if fs::metadata(&ready).await.is_ok() {
-                    continue;
-                }
-                return Ok(false);
-            }
+            // running absent: cold fetch, no prefetch in flight
+            Err(_) => return Ok(false),
         }
         tokio::time::sleep(PREFETCH_POLL_INTERVAL).await;
     }
@@ -258,6 +237,7 @@ async fn try_promote_prefetched(name: &str, dst: &Path, over: Option<&Path>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pg::backup::test_fixtures::{fs_store, put_bytes, trace_all};
 
     // First 4 bytes LE: 0xD10D (PG14 page magic) clears the >= 0xD061 floor
     const VALID_MAGIC: [u8; 4] = [0x0D, 0xD1, 0x00, 0x00];
@@ -289,6 +269,7 @@ mod tests {
 
     #[tokio::test]
     async fn wrong_size_ready_falls_back_without_promoting() {
+        trace_all();
         let dir = tempfile::tempdir().unwrap();
         let name = "000000010000000000000005";
         let (dst, ready) = layout(dir.path(), name);
@@ -302,6 +283,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_size_promotes_or_rejects_on_magic() {
+        trace_all();
         let dir = tempfile::tempdir().unwrap();
         let seg_size = super::super::segment::wal_segment_size() as usize;
 
@@ -338,5 +320,80 @@ mod tests {
             !fs::try_exists(&bad_dst).await.unwrap(),
             "bad segment removed"
         );
+    }
+
+    #[tokio::test]
+    async fn promote_surfaces_stat_and_rename_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "000000010000000000000009";
+        // prefetch dir under a regular file: stat fails with ENOTDIR
+        let file = dir.path().join("file");
+        fs::write(&file, b"").await.unwrap();
+        let dst = dir.path().join(name);
+        let e = try_promote_prefetched(name, &dst, Some(&file)).await;
+        assert!(e.unwrap_err().to_string().contains("stat prefetched"));
+
+        // full-size ready but dst is a non-empty dir: rename fails
+        let (dst, ready) = layout(dir.path(), name);
+        fs::create_dir_all(dst.join("x")).await.unwrap();
+        fs::create_dir_all(ready.parent().unwrap()).await.unwrap();
+        let seg_size = super::super::segment::wal_segment_size() as usize;
+        fs::write(&ready, vec![0u8; seg_size]).await.unwrap();
+        let e = try_promote_prefetched(name, &dst, None).await.unwrap_err();
+        assert!(e.to_string().contains("promote prefetched"), "{e}");
+        assert!(
+            check_wal_file_magic(&dir.path().join("nope"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_surfaces_tmp_create_and_rename_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(&dir.path().join("store"));
+        let name = "000000010000000000000001";
+        put_bytes(&s, &format!("wal_005/{name}"), b"seg".to_vec()).await;
+        let pg_wal = dir.path().join("pg_wal");
+        let settings = Settings::default();
+
+        let dst = pg_wal.join("tmp_is_dir");
+        fs::create_dir_all(tmp_path(&dst)).await.unwrap();
+        let e = handle(&settings, s.clone(), name, &dst, Prefetch::Off).await;
+        assert!(e.unwrap_err().to_string().contains("create"));
+
+        let dst = pg_wal.join("dst_is_dir");
+        fs::create_dir_all(dst.join("x")).await.unwrap();
+        let e = handle(&settings, s.clone(), name, &dst, Prefetch::Off).await;
+        assert!(e.unwrap_err().to_string().contains("rename"));
+        let e = handle(&settings, s, name, Path::new("/"), Prefetch::Off).await;
+        assert!(e.unwrap_err().to_string().contains("no parent"));
+    }
+
+    #[tokio::test]
+    async fn in_process_prefetch_failure_is_logged_not_returned() {
+        trace_all();
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(&dir.path().join("store"));
+        // fetchable, but not a segment name the prefetcher can step from
+        put_bytes(&s, "wal_005/notasegment", b"x".to_vec()).await;
+        let settings = Settings {
+            download_concurrency: 2,
+            ..Default::default()
+        };
+        let dst = dir.path().join("pg_wal/RECOVERYXLOG");
+        handle(&settings, s, "notasegment", &dst, Prefetch::InProcess)
+            .await
+            .unwrap();
+        // current-thread runtime: spawned prefetch runs to its error here
+        tokio::task::yield_now().await;
+        assert_eq!(fs::read(&dst).await.unwrap(), b"x");
+    }
+
+    #[test]
+    fn fork_spawn_failure_is_logged() {
+        trace_all();
+        // NUL in an argument fails spawn before anything executes
+        fork_prefetch("bad\0name", Path::new("pg_wal"), Some(Path::new("c.env")));
     }
 }

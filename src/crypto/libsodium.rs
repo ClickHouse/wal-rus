@@ -140,20 +140,20 @@ fn fixed_len(decoded: &[u8]) -> Result<[u8; KEY_BYTES]> {
 }
 
 pub fn resolve(vars: &crate::config::Vars) -> Result<Option<DynCrypter>> {
-    let key_inline = vars.get("WALG_LIBSODIUM_KEY");
-    let key_path = vars.get("WALG_LIBSODIUM_KEY_PATH");
-    if key_inline.is_none() && key_path.is_none() {
-        return Ok(None);
-    }
-    let transform = KeyTransform::from_name(
-        vars.get("WALG_LIBSODIUM_KEY_TRANSFORM")
-            .unwrap_or_default()
-            .as_str(),
-    )?;
-    let crypter = match (key_inline, key_path) {
-        (Some(k), _) => LibsodiumCrypter::from_inline(&k, transform)?,
-        (_, Some(p)) => LibsodiumCrypter::from_path(&p, transform)?,
-        _ => unreachable!(),
+    let transform = || {
+        KeyTransform::from_name(
+            vars.get("WALG_LIBSODIUM_KEY_TRANSFORM")
+                .unwrap_or_default()
+                .as_str(),
+        )
+    };
+    let crypter = match (
+        vars.get("WALG_LIBSODIUM_KEY"),
+        vars.get("WALG_LIBSODIUM_KEY_PATH"),
+    ) {
+        (None, None) => return Ok(None),
+        (Some(k), _) => LibsodiumCrypter::from_inline(&k, transform()?)?,
+        (None, Some(p)) => LibsodiumCrypter::from_path(&p, transform()?)?,
     };
     Ok(Some(Arc::new(crypter)))
 }
@@ -231,7 +231,7 @@ impl EncryptReader {
         self.stream = Some(state);
     }
 
-    fn push_chunk(&mut self, last: bool) -> std::io::Result<()> {
+    fn push_chunk(&mut self, last: bool) {
         let s = self.stream.as_mut().expect("init_if_needed called");
         let tag = if last { TAG_FINAL } else { TAG_MESSAGE };
         debug_assert!(self.out.is_empty(), "push only after full drain");
@@ -243,15 +243,11 @@ impl EncryptReader {
             None,
             tag,
         )
-        .map_err(|e| {
-            self.out.clear();
-            std::io::Error::other(format!("libsodium push: {e}"))
-        })?;
+        .expect("out sized to chunk + ABYTES");
         self.in_filled = 0;
         if last {
             self.finalized = true;
         }
-        Ok(())
     }
 }
 
@@ -291,9 +287,9 @@ impl AsyncRead for EncryptReader {
 
             // 3) Push a chunk
             if me.in_filled == CHUNK_SIZE && !me.eof {
-                me.push_chunk(false)?;
+                me.push_chunk(false);
             } else if me.eof {
-                me.push_chunk(true)?;
+                me.push_chunk(true);
             }
             // loop back to drain
         }
@@ -722,5 +718,29 @@ mod tests {
         let mut dec = c.decrypt_reader(Box::pin(Cursor::new(short)));
         let mut out = Vec::new();
         assert!(dec.read_to_end(&mut out).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn decrypt_propagates_inner_error_mid_header() {
+        let c = LibsodiumCrypter::new(key());
+        // partial header, then the next header read errors
+        let mut dec = c.decrypt_reader(Box::pin(FailAfter {
+            data: vec![0u8; HEADER_BYTES / 2],
+            pos: 0,
+        }));
+        assert!(dec.read_to_end(&mut Vec::new()).await.is_err());
+    }
+
+    #[test]
+    fn resolve_reads_key_path_with_transform() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("key");
+        std::fs::write(&key_file, hex::encode(key())).unwrap();
+        let env = dir.path().join("c.env");
+        let path = key_file.display();
+        let conf = format!("WALG_LIBSODIUM_KEY_PATH={path}\nWALG_LIBSODIUM_KEY_TRANSFORM=hex\n");
+        std::fs::write(&env, conf).unwrap();
+        let vars = crate::config::Vars::load(&env).unwrap();
+        assert_eq!(resolve(&vars).unwrap().unwrap().name(), "libsodium");
     }
 }

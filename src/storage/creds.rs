@@ -98,8 +98,7 @@ impl ImdsProvider {
             .timeout(Duration::from_secs(5))
             .connect_timeout(Duration::from_secs(1))
             .no_proxy()
-            .build()
-            .map_err(|e| StorageError::Config(format!("imds client: {e}")))?;
+            .build()?;
         Ok(Self {
             client,
             endpoint,
@@ -229,11 +228,11 @@ mod tests {
                 ("PUT", TOKEN_PATH) => Resp::new(200).body(b"TOKEN".to_vec()),
                 ("GET", _) if require_token && !has_token => Resp::new(401),
                 ("GET", IAM_PATH) => Resp::new(200).body(b"myrole".to_vec()),
-                ("GET", p) if p == format!("{IAM_PATH}myrole") => {
+                _ => {
+                    assert_eq!(req.path, format!("{IAM_PATH}myrole"));
                     f.fetch_add(1, Ordering::SeqCst);
                     Resp::new(200).body(creds_json(&expiration).into_bytes())
                 }
-                _ => Resp::new(404),
             }
         })
         .await;
@@ -283,14 +282,14 @@ mod tests {
             move |req: &Req| match (req.method.as_str(), req.path.as_str()) {
                 ("PUT", TOKEN_PATH) => Resp::new(404),
                 ("GET", IAM_PATH) => Resp::new(200).body(b"myrole".to_vec()),
-                ("GET", p) if p == format!("{IAM_PATH}myrole") => {
+                _ => {
+                    assert_eq!(req.path, format!("{IAM_PATH}myrole"));
                     f.fetch_add(1, Ordering::SeqCst);
                     Resp::new(200).body(
                         creds_json(&(Timestamp::now() + Duration::from_secs(6 * 3600)).to_string())
                             .into_bytes(),
                     )
                 }
-                _ => Resp::new(404),
             },
         )
         .await;
@@ -300,9 +299,9 @@ mod tests {
 
     #[tokio::test]
     async fn errors_when_no_role_attached() {
-        let base = serve(|req: &Req| match (req.method.as_str(), req.path.as_str()) {
-            ("PUT", TOKEN_PATH) => Resp::new(200).body(b"TOKEN".to_vec()),
-            ("GET", IAM_PATH) => Resp::new(200).body(Vec::new()),
+        // token PUT 404s, v1 role GET answers empty
+        let base = serve(|req: &Req| match req.method.as_str() {
+            "GET" => Resp::new(200).body(Vec::new()),
             _ => Resp::new(404),
         })
         .await;
@@ -335,10 +334,9 @@ mod tests {
     #[tokio::test]
     async fn http_error_surfaces_when_role_fetch_fails() {
         // token PUT succeeds; the IAM role GET 500s, so get() returns Http
-        let base = serve(|req: &Req| match (req.method.as_str(), req.path.as_str()) {
-            ("PUT", TOKEN_PATH) => Resp::new(200).body(b"TOKEN".to_vec()),
-            ("GET", IAM_PATH) => Resp::new(500).body(b"boom".to_vec()),
-            _ => Resp::new(404),
+        let base = serve(|req: &Req| match req.method.as_str() {
+            "PUT" => Resp::new(200).body(b"TOKEN".to_vec()),
+            _ => Resp::new(500).body(b"boom".to_vec()),
         })
         .await;
         let p = ImdsProvider::with_endpoint(base).unwrap();
@@ -376,5 +374,23 @@ mod tests {
         // is what rejects it
         let body = r#"{"Code":"AssumeRoleUnauthorizedAccess","AccessKeyId":"x","SecretAccessKey":"y","Token":"z","Expiration":"2030-01-01T00:00:00Z"}"#;
         assert!(matches!(parse_creds(body), Err(StorageError::Auth(_))));
+    }
+
+    #[tokio::test]
+    async fn unreachable_endpoint_is_transport_error() {
+        // closed port: token PUT fails quietly, role GET surfaces the error
+        let p = ImdsProvider::new(Some("http://127.0.0.1:1/".into())).unwrap();
+        assert_eq!(p.endpoint, "http://127.0.0.1:1");
+        assert!(matches!(
+            p.credentials().await,
+            Err(StorageError::Transport(_))
+        ));
+    }
+
+    #[test]
+    fn parse_creds_rejects_bad_json_and_expiration() {
+        assert!(matches!(parse_creds("{"), Err(StorageError::Auth(_))));
+        let e = parse_creds(&creds_json("tomorrow")).unwrap_err();
+        assert!(e.to_string().contains("imds expiration"), "{e}");
     }
 }

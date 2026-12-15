@@ -206,8 +206,9 @@ async fn run_async<R: AsyncRead + Send + Unpin + 'static>(
         new_hdr.path = canonical_name.clone();
 
         // Decide whether to tee this entry
-        let tee_match =
-            !is_dir && tee_builder.is_some() && opts.tee_names.iter().any(|n| n == &mapped);
+        let tee = tee_builder
+            .as_mut()
+            .filter(|_| !is_dir && opts.tee_names.iter().any(|n| n == &mapped));
 
         let (is_incremented, is_skipped) = match delta_class {
             DeltaClass::Increment {
@@ -228,7 +229,7 @@ async fn run_async<R: AsyncRead + Send + Unpin + 'static>(
                 (true, false)
             }
             DeltaClass::Passthrough | DeltaClass::Skip => {
-                if tee_match {
+                if let Some(tb) = tee {
                     // Tee path: buffer in memory (only used for small files like pg_control)
                     let mut buf = Vec::with_capacity(entry_size as usize);
                     body.read_to_end(&mut buf).await.context("read tee entry")?;
@@ -236,11 +237,9 @@ async fn run_async<R: AsyncRead + Send + Unpin + 'static>(
                         .append(&new_hdr, &buf[..])
                         .await
                         .context("append to current part")?;
-                    if let Some(tb) = tee_builder.as_mut() {
-                        tb.append(&new_hdr, &buf[..])
-                            .await
-                            .context("append to tee tar")?;
-                    }
+                    tb.append(&new_hdr, &buf[..])
+                        .await
+                        .context("append to secondary archive")?;
                 } else {
                     ctx.builder
                         .append(&new_hdr, &mut body)
@@ -274,9 +273,7 @@ async fn run_async<R: AsyncRead + Send + Unpin + 'static>(
     }
     if let Some(tb) = tee_builder.take() {
         let buf = tb.finish().await.context("finish tee tar")?;
-        if !buf.is_empty() {
-            result.tee_bytes = Some(Bytes::from(buf));
-        }
+        result.tee_bytes = Some(Bytes::from(buf));
     }
 
     result.last_file_no = file_no;
@@ -334,10 +331,7 @@ pub(crate) fn classify_for_delta(
     increment_class_for_blocks(ctx.format, entry_size, blocks_vec)
 }
 
-/// Encode the increment class for a final block set (already filtered to the
-/// file's range, ascending). Empty → `Skip`; a header-encoding failure degrades
-/// to `Passthrough` (ship full), matching `classify_for_delta`. Split out so the
-/// fs push path can rebuild the class after the page-LSN filter trims blocks
+/// Build an increment from sorted block numbers within the file. Skip an empty set.
 pub(crate) fn increment_class_for_blocks(
     format: IncrementFormat,
     entry_size: u64,
@@ -348,18 +342,13 @@ pub(crate) fn increment_class_for_blocks(
     }
     let mut header_bytes = Vec::new();
     match format {
-        IncrementFormat::Wi1 => {
-            if write_increment_header(&mut header_bytes, entry_size, &blocks).is_err() {
-                return DeltaClass::Passthrough;
-            }
-        }
+        IncrementFormat::Wi1 => write_increment_header(&mut header_bytes, entry_size, &blocks),
         IncrementFormat::Native => {
             let trunc = (entry_size / PG_PAGE_SIZE) as u32;
-            if write_native_increment_header(&mut header_bytes, trunc, &blocks).is_err() {
-                return DeltaClass::Passthrough;
-            }
+            write_native_increment_header(&mut header_bytes, trunc, &blocks)
         }
     }
+    .expect("Vec write is infallible");
     let total_size = header_bytes.len() as u64 + (blocks.len() as u64) * PG_PAGE_SIZE;
     DeltaClass::Increment {
         header_bytes,
@@ -944,16 +933,10 @@ mod tests {
         assert!(real_path.len() > 100);
 
         // pax record: "<len> path=<real_path>\n" where <len> includes itself
-        let mut len = real_path.len() + " path=\n".len();
-        let mut digits = format!("{len}").len();
-        loop {
-            let cand = len + digits;
-            if format!("{cand}").len() == digits {
-                len = cand;
-                break;
-            }
-            digits += 1;
-        }
+        let body = real_path.len() + " path=\n".len();
+        let len = (body + 1..)
+            .find(|n| n.to_string().len() == n - body)
+            .unwrap();
         let pax_record = format!("{len} path={real_path}\n");
         assert_eq!(pax_record.len(), len);
 
@@ -1403,5 +1386,57 @@ mod tests {
         }
         let total: usize = res.tar_file_sets.values().map(|v| v.len()).sum();
         assert_eq!(total, N, "tar_file_sets must account for every entry once");
+    }
+
+    #[test]
+    fn unparseable_paged_path_passes_through() {
+        let path = "base/x1/16385";
+        let ctx = Some(DeltaContext {
+            map: Arc::new(PagedFileDeltaMap::new()),
+            format: IncrementFormat::default(),
+            parent_files: parent_set(&[path]),
+            parent_start_lsn: None,
+        });
+        let class = classify_for_delta(&ctx, path, PG_PAGE_SIZE);
+        assert!(matches!(class, DeltaClass::Passthrough));
+    }
+
+    /// Zero-fill a block if input ends before it.
+    #[tokio::test]
+    async fn increment_body_reader_eof_while_skipping() {
+        let page = vec![7u8; PG_PAGE_SIZE as usize];
+        let mut src = &page[..];
+        let mut r = IncrementBodyReader::new(Vec::new(), &mut src, vec![5], 0);
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, ZERO_PAGE);
+    }
+
+    #[tokio::test]
+    async fn dropped_parts_consumer_fails_streamer() {
+        let input = build_input_tar(&[("PG_VERSION", b"16")]);
+        let opts = StreamerOpts {
+            max_tar_size: 1 << 20,
+            ..Default::default()
+        };
+        // current-thread runtime: streamer task runs only after rx drops
+        let (rx, h) = start(std::io::Cursor::new(input), opts);
+        drop(rx);
+        let err = h.await.unwrap().unwrap_err();
+        assert!(
+            err.to_string().contains("parts consumer dropped"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn part_writer_flush_edges() {
+        let (tx, rx) = mpsc::channel(1);
+        let mut w = PartWriter::new(tx, Arc::new(AtomicU64::new(0)));
+        w.flush().await.unwrap();
+        w.write_all(&vec![0; CHUNK_BYTES]).await.unwrap();
+        drop(rx);
+        let err = w.write_all(b"x").await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
     }
 }

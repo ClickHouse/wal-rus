@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use glob::Pattern;
 use tokio::io::{self, AsyncWriteExt};
@@ -57,11 +57,9 @@ pub async fn cat(
     Ok(())
 }
 
-/// `st get`: download an object to a local path. decrypt/decompress default ON.
-/// Destination resolves like wal-g `getTargetFilePath`: a missing path is used
-/// verbatim, a directory becomes `<dir>/<basename>`, an existing file is
-/// overwritten only if it is the named target. Created exclusively (O_EXCL);
-/// a partial file is removed on error
+/// `st get` decrypts and decompresses by default. As in wal-g, a directory
+/// destination keeps the object's base name. Fail if the output file already
+/// exists and try to remove any partial file on error.
 pub async fn get(
     settings: &Settings,
     storage: &DynStorage,
@@ -116,24 +114,22 @@ async fn download(
     if !decompress {
         return Ok(body);
     }
-    match Method::from_extension(extension(key)) {
+    let ext = extension(key);
+    match Method::from_extension(ext) {
         Some(method) => Ok(compression::decode(method, body)),
         None => {
             tracing::warn!(
-                "decompressor for extension '{}' was not found, will download uncompressed",
-                extension(key)
+                "decompressor for extension '{ext}' was not found, will download uncompressed"
             );
             Ok(body)
         }
     }
 }
 
-/// `st put`: upload a local file or stdin to a destination key. encrypt/compress
-/// default ON. When compress, the configured compressor's extension is appended
-/// to the destination key for both the overwrite check and the upload. Without
-/// `-f`, an existing object at the resolved key errors. `size_hint` is disabled
-/// whenever the bytes are transformed (compress or encrypt)
-#[allow(clippy::too_many_arguments)]
+/// `st put` uploads a file or stdin with encryption and compression on by
+/// default. Append the compression extension before checking or writing the
+/// key. Use `-f` to overwrite an existing object. Omit the size hint when
+/// compression or encryption is enabled.
 pub async fn put(
     settings: &Settings,
     storage: &DynStorage,
@@ -142,7 +138,6 @@ pub async fn put(
     overwrite: bool,
     encrypt: bool,
     compress: bool,
-    read_stdin: bool,
 ) -> Result<()> {
     let method = if compress {
         settings.compression
@@ -163,10 +158,7 @@ pub async fn put(
         bail!("object {key} already exists. To overwrite it, add the -f flag");
     }
 
-    let (source, size): (compression::AsyncReader, Option<u64>) = if read_stdin {
-        (Box::pin(io::stdin()), None)
-    } else {
-        let local = local_path.ok_or_else(|| anyhow!("missing local file path"))?;
+    let (source, size): (compression::AsyncReader, Option<u64>) = if let Some(local) = local_path {
         let meta = tokio::fs::metadata(local)
             .await
             .with_context(|| format!("stat the local file {}", local.display()))?;
@@ -180,6 +172,8 @@ pub async fn put(
             .await
             .with_context(|| format!("open the local file {}", local.display()))?;
         (Box::pin(file), Some(meta.len()))
+    } else {
+        (Box::pin(io::stdin()), None)
     };
 
     let compressed = compression::encode(method, source, settings.compression_level);
@@ -641,6 +635,311 @@ mod tests {
             glob_folders(&k, "basebackups_005/base_*").unwrap(),
             vec!["basebackups_005/base_000/"]
         );
+    }
+
+    /// Plain (no crypter, no codec) settings over a fresh fs store
+    fn fs_store(dir: &Path) -> (Settings, DynStorage) {
+        let settings = Settings {
+            storage: crate::config::StorageSettings::Fs {
+                path: dir.join("store").to_string_lossy().into(),
+            },
+            compression: Method::None,
+            ..Default::default()
+        };
+        let storage = settings.build_storage().unwrap();
+        (settings, storage)
+    }
+
+    #[cfg(all(feature = "libsodium", feature = "lz4"))]
+    async fn read_obj(storage: &DynStorage, key: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut r = storage.get(key).await.unwrap();
+        tokio::io::AsyncReadExt::read_to_end(&mut r, &mut out)
+            .await
+            .unwrap();
+        out
+    }
+
+    async fn put_bytes(settings: &Settings, storage: &DynStorage, key: &str, data: &[u8]) {
+        let local = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(local.path(), data).unwrap();
+        put(
+            settings,
+            storage,
+            Some(local.path()),
+            key,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[cfg(all(feature = "libsodium", feature = "lz4"))]
+    fn sealed(mut settings: Settings) -> Settings {
+        settings.compression = Method::Lz4;
+        settings.crypter = Some(std::sync::Arc::new(
+            crate::crypto::libsodium::LibsodiumCrypter::new([7; 32]),
+        ));
+        settings
+    }
+
+    #[cfg(all(feature = "libsodium", feature = "lz4"))]
+    #[tokio::test]
+    async fn put_get_roundtrip_through_crypter_and_codec() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, storage) = fs_store(dir.path());
+        let settings = sealed(settings);
+        let local = dir.path().join("src.bin");
+        let data = vec![0x42u8; 20_000];
+        std::fs::write(&local, &data).unwrap();
+
+        put(&settings, &storage, Some(&local), "obj", false, true, true)
+            .await
+            .unwrap();
+        assert_ne!(read_obj(&storage, "obj.lz4").await, data);
+        let err = put(&settings, &storage, Some(&local), "obj", false, true, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        put(&settings, &storage, Some(&local), "obj", true, true, true)
+            .await
+            .unwrap();
+
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        get(&settings, &storage, "obj.lz4", &out, true, true)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(out.join("obj.lz4")).unwrap(), data);
+        // O_EXCL refuses to clobber the file just written
+        get(&settings, &storage, "obj.lz4", &out, true, true)
+            .await
+            .unwrap_err();
+    }
+
+    #[cfg(all(feature = "libsodium", feature = "lz4"))]
+    #[tokio::test]
+    async fn copy_reencrypts_into_target_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, storage) = fs_store(dir.path());
+        put_bytes(&settings, &storage, "wal/a", b"plain").await;
+        let settings = sealed(settings);
+        let vars = crate::config::Vars::default();
+        let to = dir.path().join("sealed");
+        let to = to.to_str().unwrap();
+
+        // plain source -> encrypted target
+        copy(&settings, &vars, "", to, "wal/", false, true)
+            .await
+            .unwrap();
+        let sealed_store = settings.build_dst_storage(&vars, to).unwrap();
+        assert_ne!(read_obj(&sealed_store, "wal/a").await, b"plain");
+        // encrypted source -> plain target via explicit --from
+        let back = dir.path().join("back");
+        copy(
+            &settings,
+            &vars,
+            to,
+            back.to_str().unwrap(),
+            "",
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(back.join("wal/a")).unwrap(), b"plain");
+    }
+
+    #[tokio::test]
+    async fn copy_passes_bytes_through_untransformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, storage) = fs_store(dir.path());
+        put_bytes(&settings, &storage, "a/b", b"xyz").await;
+        let vars = crate::config::Vars::default();
+        let err = copy(&settings, &vars, "", "", "", false, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("--to"), "{err}");
+        let to = dir.path().join("dst");
+        copy(&settings, &vars, "", to.to_str().unwrap(), "", false, false)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(to.join("a/b")).unwrap(), b"xyz");
+    }
+
+    #[tokio::test]
+    async fn get_missing_object_leaves_no_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, storage) = fs_store(dir.path());
+        let dst = dir.path().join("out");
+        get(&settings, &storage, "nope", &dst, false, false)
+            .await
+            .unwrap_err();
+        assert!(!dst.exists());
+    }
+
+    #[tokio::test]
+    async fn get_unknown_extension_passes_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, storage) = fs_store(dir.path());
+        put_bytes(&settings, &storage, "x.weird", b"raw").await;
+        let dst = dir.path().join("out");
+        get(&settings, &storage, "x.weird", &dst, false, true)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"raw");
+    }
+
+    #[tokio::test]
+    async fn put_rejects_directory_and_missing_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, storage) = fs_store(dir.path());
+        let err = put(
+            &settings,
+            &storage,
+            Some(dir.path()),
+            "d",
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("directory"), "{err}");
+        let missing = dir.path().join("missing");
+        let err = put(
+            &settings,
+            &storage,
+            Some(&missing),
+            "d",
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("stat"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn rm_by_prefix_and_glob() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, storage) = fs_store(dir.path());
+        for k in ["p/a", "p/b", "q/sub/c", "q/d.lz4", "keep"] {
+            put_bytes(&settings, &storage, k, b"").await;
+        }
+        rm(&storage, "p/", false).await.unwrap();
+        // glob deletes the matching object plus every member of matching folders
+        rm(&storage, "q/*", true).await.unwrap();
+        assert_eq!(list_keys(&storage, "").await.unwrap(), ["keep"]);
+        let err = rm(&storage, "p/", false).await.unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn read_errors_surface_from_cat_and_get() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, storage) = fs_store(dir.path());
+        put_bytes(&settings, &storage, "d/x", b"").await;
+        // opening a directory succeeds, reading it fails with EISDIR
+        let err = cat(&settings, &storage, "d", false, false, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cat d"), "{err}");
+        let dst = dir.path().join("out");
+        let err = get(&settings, &storage, "d", &dst, false, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("download d"), "{err}");
+        assert!(!dst.exists(), "partial file removed");
+    }
+
+    #[tokio::test]
+    async fn storage_errors_surface_with_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, storage) = fs_store(dir.path());
+        put_bytes(&settings, &storage, "f", b"").await;
+        // `f` is a file, so any key under `f/` fails with ENOTDIR or EEXIST
+        let local = dir.path().join("local");
+        std::fs::write(&local, b"x").unwrap();
+        let err = put(
+            &settings,
+            &storage,
+            Some(&local),
+            "f/x",
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("check object existence"), "{err}");
+        let err = put(&settings, &storage, Some(&local), "f/x", true, false, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("upload f/x"), "{err}");
+        let err = rm(&storage, "f/", false).await.unwrap_err();
+        assert!(err.to_string().contains("list"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn put_rejects_unopenable_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, storage) = fs_store(dir.path());
+        // socket files stat fine but open(2) fails with ENXIO
+        let sock = dir.path().join("sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let err = put(&settings, &storage, Some(&sock), "s", false, false, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("open the local file"), "{err}");
+    }
+
+    /// Plant a non-UTF-8 file name; fs listing reports it under its lossy key
+    /// `bad\u{fffd}`, which names no real file. macOS APFS rejects such names
+    #[cfg(target_os = "linux")]
+    fn plant_lossy_name(store: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"bad\xff");
+        std::fs::write(store.join(name), b"").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rm_reports_failed_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, storage) = fs_store(dir.path());
+        plant_lossy_name(&dir.path().join("store"));
+        // a real directory under the lossy key makes remove_file hit EISDIR
+        put_bytes(&settings, &storage, "bad\u{fffd}/x", b"").await;
+        let err = rm(&storage, "bad", false).await.unwrap_err();
+        assert!(err.to_string().contains("delete bad\u{fffd}"), "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn copy_reports_failed_download_and_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, storage) = fs_store(dir.path());
+        let vars = crate::config::Vars::default();
+        put_bytes(&settings, &storage, "a/b", b"").await;
+        // dst file `a` blocks creating `a/b`
+        let dst = dir.path().join("dst");
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::write(dst.join("a"), b"").unwrap();
+        let dst = dst.to_str().unwrap();
+        let err = copy(&settings, &vars, "", dst, "a/", false, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("upload a/b"), "{err}");
+
+        plant_lossy_name(&dir.path().join("store"));
+        let err = copy(&settings, &vars, "", dst, "bad", false, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("download bad"), "{err}");
     }
 
     #[test]

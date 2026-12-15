@@ -139,12 +139,6 @@ impl AsyncRead for ChannelReader {
             }
         }
         let n = std::cmp::min(self.leftover.len(), buf.remaining());
-        if n == 0 {
-            // buf had no room; do not signal EOF, just yield with no progress
-            // and wake when the caller calls again
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
         let chunk = self.leftover.split_to(n);
         buf.put_slice(&chunk);
         Poll::Ready(Ok(()))
@@ -198,7 +192,7 @@ async fn run_inner(
     events: &mpsc::Sender<Result<BackupEvent>>,
 ) -> Result<()> {
     let cmd = build_base_backup_sql(&opts);
-    tracing::debug!(target = "base_backup", "issuing: {cmd}");
+    tracing::debug!(target: "base_backup", "sending {cmd}");
     conn.send_query(&cmd).await?;
 
     let (start_lsn, timeline) = read_lsn_row(conn).await.context("read start info")?;
@@ -361,7 +355,7 @@ async fn stream_archives(
                     b'm' => {
                         // manifest stream - we did not request it; swallow
                         tracing::warn!(
-                            target = "base_backup",
+                            target: "base_backup",
                             "manifest stream received unexpectedly; ignoring"
                         );
                         in_manifest = true;
@@ -487,6 +481,39 @@ mod tests {
         assert_eq!(&out, b"hello world!");
     }
 
+    #[tokio::test]
+    async fn channel_reader_eof_error_and_full_buffer() {
+        let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(4);
+        let mut reader = ChannelReader::new(rx);
+        tx.send(Ok(Bytes::from_static(b"x"))).await.unwrap();
+        // no room in the caller's buffer: ready without consuming
+        let mut cx = TaskCtx::from_waker(std::task::Waker::noop());
+        let mut empty = tokio::io::ReadBuf::new(&mut []);
+        let polled = Pin::new(&mut reader).poll_read(&mut cx, &mut empty);
+        assert!(matches!(polled, Poll::Ready(Ok(()))));
+        tx.send(Err(std::io::Error::other("read broke")))
+            .await
+            .unwrap();
+        drop(tx);
+        let mut out = Vec::new();
+        let err = reader.read_to_end(&mut out).await.unwrap_err();
+        assert_eq!(err.to_string(), "read broke");
+        assert_eq!(out, b"x");
+        assert_eq!(reader.read(&mut [0; 4]).await.unwrap(), 0, "EOF");
+        assert_eq!(reader.read(&mut [0; 4]).await.unwrap(), 0, "EOF stays EOF");
+
+        let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(4);
+        let mut reader = ChannelReader::new(rx);
+        tx.send(Err(std::io::Error::other("fill broke")))
+            .await
+            .unwrap();
+        drop(tx);
+        let err = reader.fill_buf().await.unwrap_err();
+        assert_eq!(err.to_string(), "fill broke");
+        assert!(reader.fill_buf().await.unwrap().is_empty(), "EOF");
+        assert!(reader.fill_buf().await.unwrap().is_empty(), "EOF stays EOF");
+    }
+
     #[test]
     fn parses_archive_header_data_dir() {
         // base.tar\0\0
@@ -597,6 +624,18 @@ mod tests {
     }
 
     #[test]
+    fn build_base_backup_command_optional_clauses() {
+        let s = build_base_backup_sql(&BaseBackupOpts {
+            no_verify_checksums: true,
+            max_rate_kib: Some(64),
+            ..Default::default()
+        });
+        assert!(s.contains("CHECKPOINT 'spread'"), "{s}");
+        assert!(s.contains("VERIFY_CHECKSUMS false"), "{s}");
+        assert!(s.contains("MAX_RATE 64"), "{s}");
+    }
+
+    #[test]
     fn quotes_label_with_apostrophe() {
         assert_eq!(quote_pg_str("it's"), "'it''s'");
     }
@@ -618,76 +657,32 @@ mod tests {
         );
     }
 
-    use bytes::{BufMut, BytesMut};
+    use bytes::BytesMut;
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::mpsc;
 
     use crate::pg::replication::conn::ReplicationConn;
+    use crate::pg::replication::test_peer::{
+        command_complete, copy_data, copy_done, copy_out_response, data_row, error, ready,
+        row_description,
+    };
 
-    fn write_msg(buf: &mut BytesMut, tag: u8, body: &[u8]) {
-        buf.put_u8(tag);
-        buf.put_i32(4 + body.len() as i32);
-        buf.put_slice(body);
+    fn lsn_row(buf: &mut BytesMut, cols: &[Option<&[u8]>]) {
+        row_description(buf, &["recptr", "tli"]);
+        data_row(buf, cols);
+        command_complete(buf, "BASE_BACKUP");
     }
 
-    fn write_cstr(buf: &mut BytesMut, s: &str) {
-        buf.put_slice(s.as_bytes());
-        buf.put_u8(0);
-    }
-
-    fn fake_row_description(buf: &mut BytesMut, fields: &[&str]) {
-        let mut body = BytesMut::new();
-        body.put_i16(fields.len() as i16);
-        for f in fields {
-            write_cstr(&mut body, f);
-            body.put_i32(0);
-            body.put_i16(0);
-            body.put_i32(25);
-            body.put_i16(-1);
-            body.put_i32(-1);
-            body.put_i16(0);
+    /// Start LSN row then tablespace result set of `tablespaces`
+    fn start_rows(buf: &mut BytesMut, tablespaces: &[&[Option<&[u8]>]]) {
+        lsn_row(buf, &[Some(b"0/3000000"), Some(b"1")]);
+        row_description(buf, &["spcoid", "spclocation", "size"]);
+        for t in tablespaces {
+            data_row(buf, t);
         }
-        write_msg(buf, b'T', &body);
-    }
-
-    fn fake_data_row(buf: &mut BytesMut, cols: &[&[u8]]) {
-        let mut body = BytesMut::new();
-        body.put_i16(cols.len() as i16);
-        for c in cols {
-            body.put_i32(c.len() as i32);
-            body.put_slice(c);
-        }
-        write_msg(buf, b'D', &body);
-    }
-
-    fn fake_command_complete(buf: &mut BytesMut, tag: &str) {
-        let mut body = BytesMut::new();
-        write_cstr(&mut body, tag);
-        write_msg(buf, b'C', &body);
-    }
-
-    fn fake_ready_for_query(buf: &mut BytesMut) {
-        write_msg(buf, b'Z', b"I");
-    }
-
-    fn fake_copy_out_response(buf: &mut BytesMut, ncols: u16) {
-        let mut body = BytesMut::new();
-        body.put_u8(0);
-        body.put_i16(ncols as i16);
-        for _ in 0..ncols {
-            body.put_i16(0);
-        }
-        write_msg(buf, b'H', &body);
-    }
-
-    fn fake_copy_done(buf: &mut BytesMut) {
-        write_msg(buf, b'c', &[]);
-    }
-
-    fn fake_copy_data(buf: &mut BytesMut, payload: &[u8]) {
-        write_msg(buf, b'd', payload);
+        command_complete(buf, "BASE_BACKUP");
     }
 
     fn fake_archive_header(name: &str, path: &str) -> Vec<u8> {
@@ -711,34 +706,25 @@ mod tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = BytesMut::new();
 
-            fake_row_description(&mut buf, &["recptr", "tli"]);
-            fake_data_row(&mut buf, &[b"0/3000000", b"1"]);
-            fake_command_complete(&mut buf, "BASE_BACKUP");
-
-            fake_row_description(&mut buf, &["spcoid", "spclocation", "size"]);
-            fake_command_complete(&mut buf, "BASE_BACKUP");
-
-            fake_copy_out_response(&mut buf, 0);
+            start_rows(&mut buf, &[]);
+            copy_out_response(&mut buf);
 
             let header = fake_archive_header("base.tar", "");
-            fake_copy_data(&mut buf, &header);
+            copy_data(&mut buf, &header);
 
             let mut chunk1 = vec![b'd'];
             chunk1.extend_from_slice(b"hello-tar-bytes-1");
-            fake_copy_data(&mut buf, &chunk1);
+            copy_data(&mut buf, &chunk1);
 
             let mut chunk2 = vec![b'd'];
             chunk2.extend_from_slice(b"and-more-2");
-            fake_copy_data(&mut buf, &chunk2);
+            copy_data(&mut buf, &chunk2);
 
-            fake_copy_done(&mut buf);
+            copy_done(&mut buf);
 
-            fake_row_description(&mut buf, &["recptr", "tli"]);
-            fake_data_row(&mut buf, &[b"0/3001000", b"1"]);
-            fake_command_complete(&mut buf, "BASE_BACKUP");
-
-            fake_command_complete(&mut buf, "BASE_BACKUP");
-            fake_ready_for_query(&mut buf);
+            lsn_row(&mut buf, &[Some(b"0/3001000"), Some(b"1")]);
+            command_complete(&mut buf, "BASE_BACKUP");
+            ready(&mut buf);
 
             sock.write_all(&buf).await.unwrap();
 
@@ -793,5 +779,220 @@ mod tests {
         assert_eq!(archives[0].0, "base.tar");
         assert_eq!(archives[0].1, b"hello-tar-bytes-1and-more-2");
         assert_eq!(finish_lsn, Some(0x0300_1000));
+    }
+
+    /// Run BASE_BACKUP against a backend replying with `script`, draining each
+    /// archive into (name, bytes). First error event ends the run
+    async fn run_script(script: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+        let (client, mut server) = tokio::io::duplex(1 << 20);
+        server.write_all(script).await.unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let conn = ReplicationConn::from_test_socket(client);
+        let pump = run_base_backup(conn, BaseBackupOpts::default(), tx);
+        let collect = async {
+            let mut archives = Vec::new();
+            while let Some(evt) = rx.recv().await {
+                if let BackupEvent::Archive { meta, mut body } = evt? {
+                    let mut data = Vec::new();
+                    while let Some(chunk) = body.recv().await {
+                        data.extend_from_slice(&chunk.unwrap());
+                    }
+                    archives.push((meta.name, data));
+                }
+            }
+            Ok(archives)
+        };
+        let ((), res) = tokio::join!(pump, collect);
+        res
+    }
+
+    fn tagged(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![tag];
+        v.extend_from_slice(body);
+        v
+    }
+
+    /// End LSN row, CommandComplete, ReadyForQuery
+    fn finish(buf: &mut BytesMut) {
+        lsn_row(buf, &[Some(b"0/3001000"), Some(b"1")]);
+        command_complete(buf, "BASE_BACKUP");
+        ready(buf);
+    }
+
+    #[tokio::test]
+    async fn unrequested_manifest_is_swallowed() {
+        crate::pg::replication::test_peer::trace_all();
+        let mut buf = BytesMut::new();
+        start_rows(&mut buf, &[&[Some(b"16384"), Some(b"/ts"), None]]);
+        copy_out_response(&mut buf);
+        copy_data(&mut buf, &fake_archive_header("16384.tar", "/ts"));
+        copy_data(&mut buf, &tagged(b'd', b"tar"));
+        copy_data(&mut buf, &tagged(b'm', b""));
+        copy_data(&mut buf, &tagged(b'd', b"{manifest}"));
+        copy_done(&mut buf);
+        finish(&mut buf);
+        let archives = run_script(&buf).await.unwrap();
+        assert_eq!(archives, [("16384.tar".to_string(), b"tar".to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn malformed_sessions_surface_errors() {
+        let ts_row = |cols: &[Option<&[u8]>]| {
+            let mut buf = BytesMut::new();
+            lsn_row(&mut buf, &[Some(b"0/1"), Some(b"1")]);
+            row_description(&mut buf, &["spcoid", "spclocation", "size"]);
+            data_row(&mut buf, cols);
+            command_complete(&mut buf, "BASE_BACKUP");
+            buf
+        };
+        let lsn = |cols: &[Option<&[u8]>]| {
+            let mut buf = BytesMut::new();
+            lsn_row(&mut buf, cols);
+            buf
+        };
+        let in_copy = |frames: &[&[u8]]| {
+            let mut buf = BytesMut::new();
+            start_rows(&mut buf, &[]);
+            copy_out_response(&mut buf);
+            for f in frames {
+                buf.extend_from_slice(f);
+            }
+            buf
+        };
+        let after_copy = |tail: &[u8]| {
+            let mut buf = in_copy(&[]);
+            copy_done(&mut buf);
+            lsn_row(&mut buf, &[Some(b"0/2"), Some(b"1")]);
+            buf.extend_from_slice(tail);
+            buf
+        };
+        let msg = |f: fn(&mut BytesMut)| {
+            let mut buf = BytesMut::new();
+            f(&mut buf);
+            buf
+        };
+        let err = msg(|b| error(b, &[(b'S', "ERROR"), (b'C', "XX000"), (b'M', "boom")]));
+        let frame = |payload: &[u8]| {
+            let mut buf = BytesMut::new();
+            copy_data(&mut buf, payload);
+            buf
+        };
+        let header = frame(&fake_archive_header("base.tar", ""));
+        let rfq = msg(ready);
+        let cases: [(BytesMut, &str); 16] = [
+            (
+                lsn(&[Some(b"0/1"), Some(b"1"), None]),
+                "expected 2 cols for LSN row, got 3",
+            ),
+            (lsn(&[None, Some(b"1")]), "null LSN column"),
+            (lsn(&[Some(b"0/1"), None]), "null timeline column"),
+            (ts_row(&[None, None]), "tablespace row needs 3 cols, got 2"),
+            (ts_row(&[None, None, Some(b"x")]), "tablespace size int"),
+            (
+                msg(|b| {
+                    start_rows(b, &[]);
+                    error(b, &[(b'M', "no backup")]);
+                }),
+                "copy-out open:  : no backup",
+            ),
+            (
+                msg(|b| {
+                    start_rows(b, &[]);
+                    ready(b);
+                }),
+                "copy-out open: unexpected message \"ReadyForQuery\"",
+            ),
+            (in_copy(&[&frame(b"")]), "empty CopyData payload"),
+            (
+                in_copy(&[&frame(b"m"), &header]),
+                "'n' tag inside manifest stream",
+            ),
+            (in_copy(&[&frame(b"x")]), "unexpected CopyData tag 'x'"),
+            (in_copy(&[&err]), "base backup copy: ERROR XX000: boom"),
+            (
+                in_copy(&[&rfq]),
+                "base backup copy: unexpected message \"ReadyForQuery\"",
+            ),
+            (
+                after_copy(&err),
+                "expect CommandComplete: ERROR XX000: boom",
+            ),
+            (
+                after_copy(&rfq),
+                "expected CommandComplete, got ReadyForQuery",
+            ),
+            (
+                after_copy(&[&msg(|b| command_complete(b, "BASE_BACKUP"))[..], &err].concat()),
+                "expect ReadyForQuery: ERROR XX000: boom",
+            ),
+            (
+                after_copy(&msg(|b| {
+                    command_complete(b, "BASE_BACKUP");
+                    command_complete(b, "BASE_BACKUP");
+                })),
+                "expected ReadyForQuery, got CommandComplete",
+            ),
+        ];
+        for (script, needle) in cases {
+            let err = run_script(&script).await.unwrap_err();
+            assert!(format!("{err:#}").contains(needle), "{needle}: {err:#}");
+        }
+    }
+
+    /// Stop when the event receiver closes. Discard archive data if its
+    /// reader closes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn dropped_consumers_drain_quietly() {
+        let mut buf = BytesMut::new();
+        start_rows(&mut buf, &[]);
+        copy_out_response(&mut buf);
+        copy_data(&mut buf, &fake_archive_header("base.tar", ""));
+        // Send enough chunks to fill the archive channel.
+        for _ in 0..9 {
+            copy_data(&mut buf, &tagged(b'd', b"chunk"));
+        }
+        copy_data(&mut buf, &fake_archive_header("base.tar", ""));
+        copy_done(&mut buf);
+        finish(&mut buf);
+
+        let script = buf.freeze();
+        let start = |cap: usize| {
+            let script = script.clone();
+            async move {
+                let (client, mut server) = tokio::io::duplex(1 << 20);
+                server.write_all(&script).await.unwrap();
+                let (tx, rx) = mpsc::channel(cap);
+                let conn = ReplicationConn::from_test_socket(client);
+                (
+                    run_base_backup(conn, BaseBackupOpts::default(), tx),
+                    rx,
+                    server,
+                )
+            }
+        };
+
+        let (pump, rx, _server) = start(1).await;
+        drop(rx);
+        pump.await;
+
+        // Close the event receiver after Start while sending Archive.
+        let (pump, mut rx, _server) = start(1).await;
+        let consumer = async {
+            assert!(matches!(rx.recv().await, Some(Ok(BackupEvent::Start(_)))));
+            drop(rx);
+        };
+        tokio::join!(pump, consumer);
+
+        let (pump, mut rx, _server) = start(4).await;
+        let consumer = async {
+            let mut finished = false;
+            while let Some(evt) = rx.recv().await {
+                // dropping each archive body unread
+                finished |= matches!(evt, Ok(BackupEvent::Finish(_)));
+            }
+            finished
+        };
+        let ((), finished) = tokio::join!(pump, consumer);
+        assert!(finished, "pump runs to Finish without archive readers");
     }
 }

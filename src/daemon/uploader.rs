@@ -63,10 +63,9 @@ impl State {
     fn mark_done(&mut self, seg: SegmentName, cap: usize) {
         if self.done.insert(seg) {
             self.done_order.push_back(seg);
-            while self.done_order.len() > cap {
-                if let Some(old) = self.done_order.pop_front() {
-                    self.done.remove(&old);
-                }
+            let excess = self.done_order.len().saturating_sub(cap);
+            for old in self.done_order.drain(..excess) {
+                self.done.remove(&old);
             }
         }
     }
@@ -194,7 +193,7 @@ impl Uploader {
             let _permit = sem
                 .acquire_owned()
                 .await
-                .map_err(|e| Arc::<str>::from(e.to_string()))?;
+                .expect("upload semaphore is never closed");
             push::handle(&settings, storage, &path)
                 .await
                 .map_err(|e| Arc::<str>::from(format!("{e:#}")))
@@ -446,6 +445,56 @@ mod tests {
         let got = scan_ready(dir, after).await;
         assert_eq!(got.len(), 1, "only the .ready marker is a candidate");
         assert_eq!(got[0].seg_no, 2);
+    }
+
+    #[tokio::test]
+    async fn failed_upload_stays_retryable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let up = uploader(dir, 1);
+        let seg = SegmentName {
+            timeline: 1,
+            log_id: 0,
+            seg_no: 1,
+        };
+        // segment file absent: push fails, driver leaves it out of `done`
+        let err = up.wal_push(&dir.join(seg.format())).await.unwrap_err();
+        assert!(err.to_string().contains("archive"), "{err}");
+        up.drain().await;
+        assert!(!up.state.lock().unwrap().done.contains(&seg));
+    }
+
+    #[tokio::test]
+    async fn lookahead_skips_done_segments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let segs = seed_segments(dir, 3);
+        let up = uploader(dir, 3);
+        up.state.lock().unwrap().mark_done(segs[1], 16);
+
+        up.kick_lookahead(dir, segs[0]).await;
+        up.drain().await;
+        assert!(!archived(dir, &segs[1]), "done segment re-uploaded");
+        assert!(archived(dir, &segs[2]));
+    }
+
+    #[tokio::test]
+    async fn scan_ready_caps_candidates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = tmp.path().join("archive_status");
+        std::fs::create_dir_all(&status).unwrap();
+        for n in 1..=MAX_SCAN_CANDIDATES as u32 + 1 {
+            std::fs::write(status.join(format!("0000000100000000{n:08X}.ready")), b"").unwrap();
+        }
+        let after = SegmentName {
+            timeline: 1,
+            log_id: 0,
+            seg_no: 0,
+        };
+        assert_eq!(
+            scan_ready(tmp.path(), after).await.len(),
+            MAX_SCAN_CANDIDATES
+        );
     }
 
     #[test]

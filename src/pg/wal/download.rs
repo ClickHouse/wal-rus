@@ -95,7 +95,7 @@ async fn write_decoded(
 /// trips wal-fetch stall detection. `Ok(false)` means another prefetcher owns
 /// it, so leave it untouched (wal-g O_EXCL parity). Prefetch never targets
 /// history files, so the configured compression is always the preferred
-/// extension
+/// extension. Caller creates `out_path`'s directory
 pub(super) async fn download_to_running(
     settings: &Settings,
     storage: &DynStorage,
@@ -103,9 +103,6 @@ pub(super) async fn download_to_running(
     out_path: &Path,
 ) -> Result<bool> {
     let (_, method, body) = open_object(storage.as_ref(), name, settings.compression).await?;
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent).await?;
-    }
     let mut out = match fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -213,5 +210,43 @@ mod tests {
         drop(tx);
         writer.await.unwrap().unwrap();
         assert_eq!(fs::metadata(&path).await.unwrap().len(), 4196);
+    }
+
+    #[tokio::test]
+    async fn download_to_running_outcomes() {
+        use crate::pg::backup::test_fixtures::{Op, fault_store, fs_store, put_bytes};
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(&dir.path().join("store"));
+        let seg = "000000010000000000000001";
+        put_bytes(&s, &format!("wal_005/{seg}.zst"), b"not zstd".to_vec()).await;
+        let settings = Settings {
+            compression: compression::Method::Zstd,
+            ..Default::default()
+        };
+        let owned = dir.path().join("owned");
+        fs::write(&owned, b"").await.unwrap();
+        assert!(
+            !download_to_running(&settings, &s, seg, &owned)
+                .await
+                .unwrap()
+        );
+        let orphan = dir.path().join("no/such/dir");
+        let e = download_to_running(&settings, &s, seg, &orphan).await;
+        assert!(e.unwrap_err().to_string().contains("create"));
+        // corrupt body: partial removed
+        let out = dir.path().join("out");
+        assert!(download_to_running(&settings, &s, seg, &out).await.is_err());
+        assert!(!fs::try_exists(&out).await.unwrap());
+        let e = read_segment(&settings, &s, seg).await.unwrap_err();
+        assert!(e.to_string().contains("read wal_005"), "{e}");
+
+        put_bytes(&s, "wal_005/00000002.history", b"tli".to_vec()).await;
+        let h = read_segment(&settings, &s, "00000002.history")
+            .await
+            .unwrap();
+        assert_eq!(h, b"tli");
+        let s = fault_store(s, |op, _| op == Op::Get);
+        let e = read_segment(&settings, &s, seg).await.unwrap_err();
+        assert!(e.to_string().starts_with("get wal_005"), "{e}");
     }
 }

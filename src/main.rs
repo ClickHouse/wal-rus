@@ -13,6 +13,13 @@ fn main() -> ExitCode {
     }
 }
 
+/// Debug builds need larger worker stacks for unoptimized futures.
+const STACK_SIZE: usize = if cfg!(debug_assertions) {
+    512 * 1024
+} else {
+    256 * 1024
+};
+
 fn run(cli: walrus::cli::Cli) -> anyhow::Result<()> {
     // Parse --config into an in-memory source (no setenv); process env overrides
     // it. Built before the runtime so worker-count resolution can read it
@@ -31,13 +38,8 @@ fn run(cli: walrus::cli::Cli) -> anyhow::Result<()> {
     } else {
         tokio::runtime::Builder::new_current_thread()
     };
-    let stack_size = if cfg!(debug_assertions) {
-        512 * 1024
-    } else {
-        256 * 1024
-    };
     builder
-        .thread_stack_size(stack_size)
+        .thread_stack_size(STACK_SIZE)
         .enable_all()
         .build()?
         .block_on(cli.run(vars))

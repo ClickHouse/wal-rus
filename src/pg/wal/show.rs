@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use serde::Serialize;
 
@@ -102,11 +102,19 @@ async fn list_segments(
         .list(&prefix)
         .await
         .with_context(|| format!("list {prefix}"))?;
+    let seg_size = wal_segment_size();
+    let segs_per_id = 0x1_0000_0000 / seg_size;
     let mut by_tli: BTreeMap<u32, std::collections::BTreeSet<SegmentName>> = BTreeMap::new();
     while let Some(item) = stream.next().await {
         let obj = item.context("list iteration")?;
         let bare = obj.key.rsplit('/').next().unwrap_or(&obj.key);
         if let Ok((seg, _)) = classify_segment_name(bare) {
+            // Reject unreachable segment numbers so gap scans can finish.
+            if u64::from(seg.seg_no) >= segs_per_id {
+                bail!(
+                    "segment {bare} is out of range for a segment size of {seg_size} bytes. Check WALG_PG_WAL_SIZE"
+                );
+            }
             by_tli.entry(seg.timeline).or_default().insert(seg);
         }
     }
@@ -137,14 +145,11 @@ fn summarize_timeline(
     while cursor != last {
         let nxt = cursor.next(seg_size);
         if !segs.contains(&nxt) {
-            // Find next present segment after `cursor`
+            // Find next present segment after `cursor`; `last` is present
             let mut probe = nxt;
             let mut missing: u64 = 0;
             while !segs.contains(&probe) {
                 missing += 1;
-                if probe == last {
-                    break;
-                }
                 probe = probe.next(seg_size);
             }
             gaps.push(GapInfo {
@@ -228,12 +233,18 @@ pub async fn integrity_for_backup(
             missing: 0,
         }]);
     };
-    let Some(&end) = segs.iter().next_back() else {
-        return Ok(Vec::new());
-    };
+    let end = *segs.last().expect("list_segments stores non-empty sets");
     let seg_size = wal_segment_size();
     let mut gaps = Vec::new();
     let mut cursor = SegmentName::from_lsn(timeline, backup_start_lsn, seg_size);
+    // Backup WAL not archived yet, extent of gap unknown
+    if cursor > end {
+        return Ok(vec![GapInfo {
+            from: cursor.format(),
+            to: "n/a".into(),
+            missing: 0,
+        }]);
+    }
     loop {
         if !segs.contains(&cursor) {
             let mut probe = cursor;
@@ -247,9 +258,6 @@ pub async fn integrity_for_backup(
                 to: probe.format(),
                 missing,
             });
-            if probe == end && !segs.contains(&end) {
-                break;
-            }
             cursor = probe;
         }
         if cursor == end {
@@ -397,6 +405,33 @@ mod tests {
             status: TimelineStatus::Lost,
         }];
         print_plain(&timelines);
+        // backups only, no segments: no range line
+        print_plain(&[summarize_timeline(2, BTreeSet::new(), vec![])]);
+    }
+
+    #[tokio::test]
+    async fn list_failure_surfaces_with_prefix() {
+        use crate::pg::backup::test_fixtures::{Op, fault_store};
+        let dir = tempfile::tempdir().unwrap();
+        let store: DynStorage = Arc::new(FsStorage::new(dir.path()).unwrap());
+        let s = fault_store(store, |op, _| op == Op::List);
+        let e = collect(s).await.unwrap_err();
+        assert_eq!(e.to_string(), "list wal_005/");
+    }
+
+    // 1MB-segment archive read as 16MB: seg_no 0x100 is unreachable via next()
+    #[tokio::test]
+    async fn collect_rejects_seg_no_past_segment_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: DynStorage = Arc::new(FsStorage::new(dir.path()).unwrap());
+        for k in [
+            "wal_005/000000010000000000000001",
+            "wal_005/000000010000000000000100",
+        ] {
+            store.put(k, empty_body(), None).await.unwrap();
+        }
+        let e = collect(store).await.unwrap_err();
+        assert!(e.to_string().contains("000000010000000000000100"), "{e}");
     }
 
     #[tokio::test]
@@ -432,6 +467,21 @@ mod tests {
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].from, "n/a");
         assert_eq!(gaps[0].missing, 0);
+    }
+
+    #[tokio::test]
+    async fn integrity_for_backup_start_past_archive_reports_open_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: DynStorage = Arc::new(FsStorage::new(dir.path()).unwrap());
+        store
+            .put("wal_005/000000010000000000000001", empty_body(), None)
+            .await
+            .unwrap();
+        let lsn = 3 * wal_segment_size();
+        let gaps = integrity_for_backup(store, lsn, 1).await.unwrap();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].from, "000000010000000000000003");
+        assert_eq!(gaps[0].to, "n/a");
     }
 
     // a sentinel whose name carries a non-hex timeline must be skipped by

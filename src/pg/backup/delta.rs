@@ -164,9 +164,6 @@ impl PagedFileDeltaMap {
 /// Validate the basename matches the `<relnode>(.<segid>)?` paged-file shape
 fn parse_paged_basename(name: &str) -> Option<(u32, Option<u32>)> {
     // wal-g regex: ^(\d+)([.]\d+)?$
-    if name.is_empty() {
-        return None;
-    }
     let (digits, rest) = take_digits(name);
     if digits.is_empty() {
         return None;
@@ -192,26 +189,17 @@ fn take_digits(s: &str) -> (&str, &str) {
 /// Extract `RelFileNode` from a tar-style relative path like
 /// `base/16384/16385` or `pg_tblspc/16400/PG_16_xxx/16384/16385`
 pub fn get_rel_file_node_from(path: &str) -> Result<RelFileNode, DeltaError> {
-    let (folder, name) = match path.rsplit_once('/') {
-        Some((f, n)) => (f, n),
-        None => return Err(DeltaError::NotPagedFile(path.into())),
-    };
+    let (folder, name) = path
+        .rsplit_once('/')
+        .ok_or_else(|| DeltaError::NotPagedFile(path.into()))?;
     let (rel_node, _) =
         parse_paged_basename(name).ok_or_else(|| DeltaError::NotPagedFile(path.into()))?;
 
     let parts: Vec<&str> = folder.split('/').collect();
-    if parts.is_empty() {
-        return Err(DeltaError::UnknownTablespace(path.into()));
-    }
-    let db_node: u32 = parts
-        .last()
-        .ok_or_else(|| DeltaError::UnknownTablespace(path.into()))?
-        .parse()
-        .map_err(|e: std::num::ParseIntError| {
-            DeltaError::PathParse(path.into(), format!("dbNode: {e}"))
-        })?;
-
     let n = parts.len();
+    let db_node: u32 = parts[n - 1].parse().map_err(|e: std::num::ParseIntError| {
+        DeltaError::PathParse(path.into(), format!("dbNode: {e}"))
+    })?;
     if n >= 2 && parts[n - 2] == DEFAULT_TABLESPACE {
         return Ok(RelFileNode {
             spc_node: DEFAULT_SPC_NODE,
@@ -298,7 +286,7 @@ pub async fn configure_delta_parent(
     let candidate = select_candidate(storage, delta).await?;
     let Some((name, v2)) = candidate else {
         tracing::info!(
-            target = "backup_push",
+            target: "backup_push",
             "no prior backup; falling back to full"
         );
         return Ok(None);
@@ -308,7 +296,7 @@ pub async fn configure_delta_parent(
     let next_inc_count = parent_inc_count.saturating_add(1).max(1);
     if next_inc_count > delta.max_steps as i32 {
         tracing::info!(
-            target = "backup_push",
+            target: "backup_push",
             "reached max delta steps ({}); falling back to full",
             delta.max_steps
         );
@@ -317,7 +305,7 @@ pub async fn configure_delta_parent(
 
     let Some(start_lsn) = v2.sentinel.backup_start_lsn else {
         tracing::info!(
-            target = "backup_push",
+            target: "backup_push",
             "parent {name} lacks BackupStartLSN; falling back to full"
         );
         return Ok(None);
@@ -325,7 +313,7 @@ pub async fn configure_delta_parent(
 
     if !new_is_permanent && !delta.from_full && v2.is_permanent {
         tracing::info!(
-            target = "backup_push",
+            target: "backup_push",
             "parent {name} is permanent but new backup is not; falling back to full"
         );
         return Ok(None);
@@ -335,7 +323,7 @@ pub async fn configure_delta_parent(
     let (effective_name, effective_v2) = if delta.from_full {
         if let Some(full_name) = v2.sentinel.increment_full_name.clone() {
             tracing::info!(
-                target = "backup_push",
+                target: "backup_push",
                 "WALG_DELTA_ORIGIN=LATEST_FULL → using chain root {full_name}"
             );
             let v = fetch_sentinel(storage, &full_name).await?;
@@ -403,7 +391,7 @@ async fn load_parent_file_set(storage: &DynStorage, name: &str) -> HashSet<Strin
         Ok(m) => m.files.into_keys().collect(),
         Err(e) => {
             tracing::warn!(
-                target = "backup_push",
+                target: "backup_push",
                 "parent {name} files_metadata unavailable ({e:#}); \
                  delta will ship paged files in full",
             );
@@ -472,7 +460,7 @@ async fn find_by_user_data(
             let v2 = match fetch_sentinel(storage, name).await {
                 Ok(v) => v,
                 Err(e) => {
-                    tracing::warn!(target = "backup_push", "skip {name}: {e:#}");
+                    tracing::warn!(target: "backup_push", "skip {name}: {e:#}");
                     continue;
                 }
             };
@@ -526,7 +514,7 @@ pub async fn build_delta_map_from_wal(
         Ok(delta) => Ok(delta),
         Err(e) => {
             tracing::warn!(
-                target = "backup_push",
+                target: "backup_push",
                 "delta sidecars unusable ({e:#}); re-parsing raw WAL [{}, {})",
                 format_pg_lsn(start_lsn),
                 format_pg_lsn(end_lsn),
@@ -643,7 +631,7 @@ async fn build_delta_map_from_sidecars(
             parser = p;
         } else {
             tracing::info!(
-                target = "backup_push",
+                target: "backup_push",
                 "delta sidecar {name} absent; raw-walking group"
             );
             walk_segments_pipelined(&ctx, g, g + n - 1, &mut parser, &mut delta).await?;
@@ -732,9 +720,6 @@ async fn build_delta_map_from_wal_full(
     wal_dir: Option<&Path>,
 ) -> Result<PagedFileDeltaMap> {
     let seg_size = wal_segment_size();
-    if end_lsn <= start_lsn {
-        return Ok(PagedFileDeltaMap::new());
-    }
     let first_seg = lsn_to_seg(start_lsn, seg_size);
     let last_seg = lsn_to_seg(end_lsn.saturating_sub(1), seg_size);
     let ctx = WalWalkCtx {
@@ -749,7 +734,7 @@ async fn build_delta_map_from_wal_full(
         return Ok(delta);
     }
     tracing::warn!(
-        target = "backup_push",
+        target: "backup_push",
         "parallel reparse hit a record spanning >1 segment; serial walk [{first_seg}, {last_seg}]",
     );
     let mut delta = PagedFileDeltaMap::new();
@@ -832,24 +817,21 @@ async fn parse_segments_parallel(
         tasks.join().await?;
     }
 
+    let fragments: Vec<SegmentBoundary> = fragments.into_iter().flatten().collect();
+
     // A fragment ending mid-record but not at a record start means a record
     // spans more than this segment + the next — pairwise stitching can't
     // recover it. Bail to the threaded serial walk
     if fragments
         .iter()
-        .flatten()
         .any(|f| !f.trailing_is_record_start && !f.trailing_head.is_empty())
     {
         return Ok(None);
     }
 
-    // Stitch each boundary record: head of segment i + leading tail of i+1.
-    // Every fragment is present: a fetch/parse error aborts join() above, so a
-    // None here is an internal invariant break, not a recoverable gap
-    for rel in 0..count.saturating_sub(1) {
-        let (Some(head), Some(tail)) = (&fragments[rel], &fragments[rel + 1]) else {
-            anyhow::bail!("missing parsed WAL fragment at offset {rel} after successful walk");
-        };
+    // Join each unfinished record to its continuation in the next segment.
+    for (rel, pair) in fragments.windows(2).enumerate() {
+        let (head, tail) = (&pair[0], &pair[1]);
         if head.trailing_head.is_empty() {
             continue; // record ended exactly at the boundary
         }
@@ -862,7 +844,7 @@ async fn parse_segments_parallel(
                 let name = seg_name_from_global(ctx.timeline, first_seg + rel as u64, ctx.seg_size)
                     .format();
                 tracing::warn!(
-                    target = "backup_push",
+                    target: "backup_push",
                     "boundary record after segment {name} unparseable ({e}); serial walk",
                 );
                 return Ok(None);
@@ -984,8 +966,6 @@ async fn walk_segments_pipelined(
     Ok(())
 }
 
-/// Read one WAL segment fully into memory so the next segment can prefetch while
-/// this one parses. Bounded at ~2 × seg_size in flight.
 /// Bounded wait for the archiver to ship a just-switched-out WAL segment.
 /// full-jitter, ~11s worst case (sum of capped backoffs over 10 attempts)
 const WAL_ARCHIVE_WAIT: RetryPolicy = RetryPolicy {
@@ -995,6 +975,7 @@ const WAL_ARCHIVE_WAIT: RetryPolicy = RetryPolicy {
     jitter: true,
 };
 
+/// Buffer one WAL segment so download and decompression can overlap parsing.
 async fn fetch_segment(
     settings: &crate::config::Settings,
     storage: &DynStorage,
@@ -1134,6 +1115,31 @@ mod tests {
     }
 
     #[test]
+    fn rel_file_node_rejects_malformed_paths() {
+        let node = get_rel_file_node_from;
+        assert!(matches!(node("16385"), Err(DeltaError::NotPagedFile(_))));
+        assert!(matches!(
+            node("base/1/2.x"),
+            Err(DeltaError::NotPagedFile(_))
+        ));
+        assert!(matches!(
+            node("base/1/2."),
+            Err(DeltaError::NotPagedFile(_))
+        ));
+        assert!(matches!(node("base/x/2"), Err(DeltaError::PathParse(..))));
+        assert!(matches!(
+            node("pg_tblspc/1/2"),
+            Err(DeltaError::UnknownTablespace(_))
+        ));
+        let bad_spc = node("pg_tblspc/x/PG_16/1/2");
+        assert!(matches!(bad_spc, Err(DeltaError::PathParse(..))));
+        assert!(matches!(
+            node("other/1/2"),
+            Err(DeltaError::UnknownTablespace(_))
+        ));
+    }
+
+    #[test]
     fn is_paged_path_classifications() {
         assert!(is_paged_path("base/16384/16385"));
         assert!(is_paged_path("base/16384/16385.1"));
@@ -1178,30 +1184,6 @@ mod tests {
     fn delta_map_unchanged_relfile_returns_none() {
         let m = PagedFileDeltaMap::new();
         assert!(m.blocks_for("base/16384/16385").unwrap().is_none());
-    }
-
-    #[test]
-    fn sidecar_format_round_trip() {
-        // Bytes the streaming writer emits: tuples + terminator + parser state
-        use crate::pg::walparser::{read_locations_from, write_locations_to};
-        let mut buf = Vec::new();
-        write_locations_to(
-            &mut buf,
-            &[
-                BlockLocation::new(DEFAULT_SPC_NODE, 16384, 16385, 7),
-                BlockLocation::new(DEFAULT_SPC_NODE, 16384, 16386, 0),
-            ],
-        )
-        .unwrap();
-        WalParser::new().save(&mut buf).unwrap();
-
-        let mut cur = buf.as_slice();
-        let locs = read_locations_from(&mut cur).unwrap();
-        assert_eq!(locs.len(), 2);
-        assert_eq!(locs[0].block_no, 7);
-        assert_eq!(locs[1].block_no, 0);
-        let wp = WalParser::load(&mut cur).unwrap();
-        assert!(wp.current_record_data().is_empty());
     }
 
     #[test]
@@ -1360,6 +1342,290 @@ mod tests {
         assert_eq!(
             a.blocks_for("base/16384/16386").unwrap().unwrap(),
             vec![0u32]
+        );
+    }
+
+    fn sentinel_at(start: Option<u64>) -> BackupSentinelDtoV2 {
+        use crate::pg::backup::BackupSentinelDto;
+        BackupSentinelDtoV2 {
+            sentinel: BackupSentinelDto {
+                backup_start_lsn: start.and_then(NonZeroU64::new),
+                pg_version: 170000,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn steps(max_steps: u32) -> crate::config::DeltaSettings {
+        crate::config::DeltaSettings {
+            max_steps,
+            ..Default::default()
+        }
+    }
+
+    /// Seed `v2` as the only backup, then resolve a parent for a non-permanent push
+    async fn parent_of(
+        v2: BackupSentinelDtoV2,
+        delta: crate::config::DeltaSettings,
+    ) -> Result<Option<PrevBackupInfo>> {
+        use crate::pg::backup::format_backup_name;
+        use crate::pg::backup::test_fixtures::{fs_store, put_sentinel};
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        let seg = DEFAULT_WAL_SEG_SIZE;
+        put_sentinel(&s, &format_backup_name(1, seg, seg), &v2).await;
+        configure_delta_parent(&s, &delta, false).await
+    }
+
+    #[tokio::test]
+    async fn configure_delta_parent_falls_back_to_full() {
+        use crate::pg::backup::test_fixtures::{fs_store, trace_all};
+        trace_all();
+        let seg = DEFAULT_WAL_SEG_SIZE;
+        let dir = tempfile::tempdir().unwrap();
+        let empty = configure_delta_parent(&fs_store(dir.path()), &steps(1), false).await;
+        assert!(empty.unwrap().is_none(), "no prior backup");
+
+        let mut chained = sentinel_at(Some(seg));
+        chained.sentinel.increment_count = Some(1);
+        assert!(parent_of(chained, steps(1)).await.unwrap().is_none());
+        assert!(
+            parent_of(sentinel_at(None), steps(1))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut permanent = sentinel_at(Some(seg));
+        permanent.is_permanent = true;
+        assert!(parent_of(permanent, steps(1)).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn configure_delta_parent_latest_full_walks_to_root() {
+        use crate::pg::backup::format_backup_name;
+        use crate::pg::backup::test_fixtures::{fs_store, put_sentinel, trace_all};
+        trace_all();
+        let seg = DEFAULT_WAL_SEG_SIZE;
+        let mut delta = crate::config::DeltaSettings {
+            max_steps: 5,
+            from_full: true,
+            ..Default::default()
+        };
+        // full parent: no root indirection
+        let p = parent_of(sentinel_at(Some(seg)), delta.clone()).await;
+        assert_eq!(p.unwrap().unwrap().start_lsn, seg);
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        let root = format_backup_name(1, seg, seg);
+        let child = format_backup_name(1, 3 * seg, seg);
+        delta.from_name = Some(child.clone());
+        let mut v2 = sentinel_at(Some(3 * seg));
+        v2.sentinel.increment_full_name = Some(root.clone());
+        v2.sentinel.increment_count = Some(1);
+        put_sentinel(&s, &child, &v2).await;
+        put_sentinel(&s, &root, &sentinel_at(Some(seg))).await;
+        let p = configure_delta_parent(&s, &delta, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((p.name.as_str(), p.start_lsn), (root.as_str(), seg));
+
+        // root without start LSN can't anchor the chain
+        put_sentinel(&s, &root, &sentinel_at(None)).await;
+        let err = configure_delta_parent(&s, &delta, false).await.unwrap_err();
+        assert!(format!("{err:#}").contains("after revalidation"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn configure_delta_parent_by_name_and_user_data() {
+        use crate::pg::backup::format_backup_name;
+        use crate::pg::backup::test_fixtures::{fs_store, put_sentinel};
+        let seg = DEFAULT_WAL_SEG_SIZE;
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        let name = format_backup_name(1, seg, seg);
+        let mut v2 = sentinel_at(Some(seg));
+        v2.sentinel.user_data = Some(serde_json::json!({"k": 1}));
+        put_sentinel(&s, &name, &v2).await;
+        let by =
+            |from_name: Option<&str>, from_user_data: Option<&str>| crate::config::DeltaSettings {
+                max_steps: 1,
+                from_full: false,
+                from_name: from_name.map(String::from),
+                from_user_data: from_user_data.map(String::from),
+            };
+        let p = configure_delta_parent(&s, &by(Some(&name), None), false).await;
+        assert_eq!(p.unwrap().unwrap().name, name);
+        let p = configure_delta_parent(&s, &by(None, Some(r#"{"k":1}"#)), false).await;
+        assert_eq!(p.unwrap().unwrap().name, name);
+
+        // names that don't encode a segment can't yield a timeline
+        put_sentinel(&s, "odd", &v2).await;
+        let err = configure_delta_parent(&s, &by(Some("odd"), None), false).await;
+        assert!(format!("{:#}", err.unwrap_err()).contains("cannot derive timeline"));
+        let bad = format!("base_{}", "Z".repeat(24));
+        put_sentinel(&s, &bad, &v2).await;
+        let err = configure_delta_parent(&s, &by(Some(&bad), None), false).await;
+        assert!(format!("{:#}", err.unwrap_err()).contains("parse timeline"));
+    }
+
+    #[tokio::test]
+    async fn parent_search_skips_unreadable_and_surfaces_list_errors() {
+        use crate::pg::backup::test_fixtures::{
+            Op, fault_store, fs_store, put_bytes, put_sentinel, trace_all,
+        };
+        use crate::pg::backup::{files_metadata_key, format_backup_name, sentinel_key};
+        trace_all();
+        let seg = DEFAULT_WAL_SEG_SIZE;
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        put_bytes(&s, &sentinel_key("base_broken"), b"{".to_vec()).await;
+        let name = format_backup_name(1, seg, seg);
+        put_bytes(&s, &files_metadata_key(&name), b"{}".to_vec()).await;
+        let mut v2 = sentinel_at(Some(seg));
+        v2.sentinel.user_data = Some(serde_json::json!("x"));
+        put_sentinel(&s, &name, &v2).await;
+        // Scan past the broken sentinel and the non-sentinel key.
+        assert!(find_by_user_data(&s, r#""y""#).await.unwrap().is_none());
+
+        let failing = fault_store(s, |op, _| op == Op::List);
+        let err = configure_delta_parent(&failing, &steps(1), false).await;
+        assert!(format!("{:#}", err.unwrap_err()).contains("list basebackups_005/"));
+        let err = find_by_user_data(&failing, r#""x""#).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("list basebackups_005/"),
+            "{err:#}"
+        );
+    }
+
+    fn walk_settings() -> crate::config::Settings {
+        crate::config::Settings {
+            compression: compression::Method::None,
+            ..Default::default()
+        }
+    }
+
+    /// Write segments on timeline 1. Each segment touches its own block number.
+    async fn seed_segments(s: &DynStorage, segs: std::ops::RangeInclusive<u64>) {
+        use crate::pg::backup::test_fixtures::{one_record_segment, put_bytes};
+        for g in segs {
+            let name = seg_name_from_global(1, g, DEFAULT_WAL_SEG_SIZE).format();
+            let key = format!("{}/{name}", crate::pg::WAL_FOLDER);
+            put_bytes(s, &key, one_record_segment(g as u32)).await;
+        }
+    }
+
+    async fn walk(s: &DynStorage, start_seg: u64, end_lsn: u64) -> Result<Vec<u32>> {
+        let seg = DEFAULT_WAL_SEG_SIZE;
+        let method = compression::Method::None;
+        let map = build_delta_map_from_wal(
+            &walk_settings(),
+            s,
+            1,
+            start_seg * seg,
+            end_lsn,
+            method,
+            None,
+        )
+        .await?;
+        Ok(map.locations().into_iter().map(|l| l.block_no).collect())
+    }
+
+    #[tokio::test]
+    async fn wal_walk_empty_range_and_sub_group_range() {
+        use crate::pg::backup::test_fixtures::fs_store;
+        let seg = DEFAULT_WAL_SEG_SIZE;
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        assert!(walk(&s, 2, 2 * seg).await.unwrap().is_empty());
+        // A range within group 0 uses raw WAL because it contains no whole group.
+        seed_segments(&s, 1..=16).await;
+        assert_eq!(walk(&s, 1, 2 * seg + 100).await.unwrap(), vec![1, 2]);
+        // Two partial groups still contain no whole group.
+        let want: Vec<u32> = (1..=16).collect();
+        assert_eq!(walk(&s, 1, 16 * seg + 100).await.unwrap(), want);
+    }
+
+    #[tokio::test]
+    async fn wal_walk_sidecar_absent_and_storage_faults() {
+        use crate::pg::backup::test_fixtures::{Op, fault_store, fs_store, put_bytes, trace_all};
+        trace_all();
+        let seg = DEFAULT_WAL_SEG_SIZE;
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        seed_segments(&s, 16..=31).await;
+        let want: Vec<u32> = (16..=31).collect();
+        // end on a group boundary leaves no trailing partial group
+        assert_eq!(walk(&s, 16, 32 * seg).await.unwrap(), want);
+
+        let stat_fails = fault_store(s.clone(), |op, _| op == Op::Exists);
+        assert_eq!(walk(&stat_fails, 16, 32 * seg).await.unwrap(), want);
+
+        let group = delta_group_name(1, 16, seg);
+        let key = delta_storage_key(&group, compression::Method::None);
+        put_bytes(&s, &key, Vec::new()).await;
+        let get_fails = fault_store(s, |op, k| op == Op::Get && k.ends_with("_delta"));
+        assert_eq!(walk(&get_fails, 16, 32 * seg).await.unwrap(), want);
+    }
+
+    #[tokio::test]
+    async fn fold_sidecar_surfaces_decode_error() {
+        use crate::pg::backup::test_fixtures::{fs_store, put_bytes};
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        let method = compression::Method::Lz4;
+        let group = delta_group_name(1, 0, DEFAULT_WAL_SEG_SIZE);
+        put_bytes(&s, &delta_storage_key(&group, method), vec![0xAB; 64]).await;
+        let res = fold_sidecar_into_map(
+            &walk_settings(),
+            &s,
+            &group,
+            method,
+            PagedFileDeltaMap::new(),
+        )
+        .await;
+        let err = res.unwrap_err();
+        assert!(format!("{err:#}").contains("read sidecar tuple"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn wal_walk_surfaces_segment_read_errors() {
+        use crate::pg::backup::test_fixtures::{fs_store, put_bytes};
+        let seg = DEFAULT_WAL_SEG_SIZE;
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        let settings = walk_settings();
+        let name = |g| seg_name_from_global(1, g, seg).format();
+        let wal = crate::pg::WAL_FOLDER;
+
+        // unparseable raw segment
+        put_bytes(&s, &format!("{wal}/{}", name(1)), vec![0xFF; 8192]).await;
+        let err = walk(&s, 1, seg + 100).await.unwrap_err();
+        assert!(format!("{err:#}").contains("parse segment"), "{err:#}");
+
+        // undecodable compressed segment
+        let lz4 = compression::Method::Lz4;
+        put_bytes(
+            &s,
+            &format!("{wal}/{}.{}", name(1), lz4.extension()),
+            vec![0xAB; 64],
+        )
+        .await;
+        let res = build_delta_map_from_wal(&settings, &s, 1, seg, seg + 100, lz4, None).await;
+        let err = res.unwrap_err();
+        assert!(format!("{err:#}").contains("read segment"), "{err:#}");
+
+        // local pg_wal entry that isn't a readable file
+        let pg_wal = dir.path().join("pg_wal");
+        std::fs::create_dir_all(pg_wal.join(name(1))).unwrap();
+        let method = compression::Method::None;
+        let res = build_delta_map_from_wal(&settings, &s, 1, seg, seg + 100, method, Some(&pg_wal));
+        let err = res.await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("read local wal segment"),
+            "{err:#}"
         );
     }
 }

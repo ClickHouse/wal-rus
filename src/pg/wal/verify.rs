@@ -306,4 +306,22 @@ mod tests {
         // json branch
         run(s, Check::All, true).await.unwrap();
     }
+
+    #[tokio::test]
+    async fn run_plain_prints_empty_and_failure_reports() {
+        // empty store: no backup, no timelines
+        let dir = tempfile::tempdir().unwrap();
+        run(fs_store(dir.path()), Check::All, false).await.unwrap();
+
+        // backup without start LSN, archived WAL on another timeline
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        let mut sent = sentinel(2);
+        sent.sentinel.backup_start_lsn = None;
+        put_sentinel(&s, "base_000000010000000000000002", &sent).await;
+        put_wal_segment(&s, "000000020000000000000009").await;
+        for check in [Check::Integrity, Check::Timeline] {
+            assert!(run(s.clone(), check, false).await.is_err(), "{check:?}");
+        }
+    }
 }

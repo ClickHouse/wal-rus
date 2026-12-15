@@ -28,7 +28,7 @@ pub async fn show(storage: DynStorage, name: &str, format: Format) -> Result<()>
         Ok(f) => Some(f),
         Err(e) => {
             tracing::warn!(
-                target = "backup_show",
+                target: "backup_show",
                 "files_metadata missing or unparseable for {resolved}: {e:#}"
             );
             None
@@ -63,7 +63,7 @@ pub async fn mark(storage: DynStorage, name: &str, permanent: bool) -> Result<()
     let mut sentinel = fetch_sentinel(&storage, &resolved).await?;
     if sentinel.is_permanent == permanent {
         tracing::info!(
-            target = "backup_mark",
+            target: "backup_mark",
             "{resolved} already IsPermanent={permanent}; no-op"
         );
         return Ok(());
@@ -103,7 +103,7 @@ pub async fn resolve_by_user_data(storage: &DynStorage, user_data_str: &str) -> 
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(
-                    target = "backup_mark",
+                    target: "backup_mark",
                     "skip {name} during user-data search: {e:#}"
                 );
                 continue;
@@ -195,7 +195,9 @@ mod tests {
     use std::num::NonZeroU64;
 
     use super::*;
-    use crate::pg::backup::test_fixtures::{fs_store, put_files_metadata, put_sentinel};
+    use crate::pg::backup::test_fixtures::{
+        Op, fault_store, fs_store, put_bytes, put_files_metadata, put_sentinel,
+    };
     use crate::pg::backup::{BackupSentinelDto, FileDescription, LATEST, TablespaceSpec};
 
     const NAME: &str = "base_000000010000000000000002";
@@ -255,5 +257,53 @@ mod tests {
         let s = fs_store(dir.path());
         put_sentinel(&s, NAME, &sentinel()).await;
         show(s, NAME, Format::Plain).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn show_without_lsns_and_unlocated_tablespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        let mut sent = BackupSentinelDtoV2::default();
+        let mut spec = TablespaceSpec::new("/d");
+        spec.tablespace_names.push("16384".into());
+        sent.sentinel.tablespace_spec = Some(spec);
+        put_sentinel(&s, NAME, &sent).await;
+        show(s, NAME, Format::Plain).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mark_noop_and_put_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        put_sentinel(&s, NAME, &sentinel()).await;
+        mark(s.clone(), NAME, false).await.unwrap();
+        let failing = fault_store(s, |op, _| op == Op::Put);
+        let err = mark(failing, NAME, true).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("put basebackups_005/"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn user_data_search_errors_and_skips() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        let err = resolve_by_user_data(&s, "{").await.unwrap_err();
+        assert!(err.to_string().contains("not valid JSON"), "{err:#}");
+
+        let mut sent = sentinel();
+        sent.sentinel.user_data = Some(serde_json::json!({"k": 1}));
+        put_sentinel(&s, NAME, &sent).await;
+        let bad = sentinel_key("base_000000010000000000000003");
+        put_bytes(&s, &bad, b"{".to_vec()).await;
+        assert_eq!(resolve_by_user_data(&s, r#"{"k":1}"#).await.unwrap(), NAME);
+
+        let failing = fault_store(s, |op, _| op == Op::List);
+        let err = resolve_by_user_data(&failing, "1").await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("list basebackups_005/"),
+            "{err:#}"
+        );
     }
 }

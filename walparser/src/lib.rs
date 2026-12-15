@@ -17,10 +17,10 @@
 //! Page size assumed 8 KiB (`BLOCK_SIZE`). Non-default WAL/block sizes are
 //! unsupported & match wal-g's behavior
 //!
-//! `no_std` + `alloc`. The default `std` feature adds the `std::io`
-//! adapters (`WalParser::save`/`load`, `extract_locations_from_wal_file`,
-//! delta location list readers/writers); the slice-based parsers & the
-//! per-segment walk need only `alloc`
+//! Use slice-based parsers and `walk_segment_locations` in `no_std` builds
+//! with `alloc`. Enable `std` (on by default) for `WalParser::save`,
+//! `WalParser::load`, `extract_locations_from_wal_file`, and delta location
+//! list writers.
 
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
@@ -36,10 +36,7 @@ pub use parse::{
 };
 pub use state::{ParsePageError, SegmentBoundary, WalParser, walk_segment_locations};
 #[cfg(feature = "std")]
-pub use state::{
-    ReadLocationsError, extract_locations_from_wal_file, read_locations_from,
-    write_location_tuples, write_locations_to,
-};
+pub use state::{extract_locations_from_wal_file, write_location_tuples, write_locations_to};
 pub use types::{
     BKP_BLOCK_HAS_IMAGE, BKP_IMAGE_COMPRESS_LZ4, BKP_IMAGE_COMPRESS_MASK, BKP_IMAGE_COMPRESS_PGLZ,
     BKP_IMAGE_COMPRESS_ZSTD, BKP_IMAGE_HAS_HOLE, BLOCK_SIZE, BlockLocation, FpiCompressionMethod,

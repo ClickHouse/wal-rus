@@ -94,7 +94,7 @@ pub fn read_for_range(
     let mut state: BTreeMap<RelForkKey, RelForkState> = BTreeMap::new();
     for f in &selected {
         tracing::info!(
-            target = "backup_push",
+            target: "backup_push",
             "reading WAL summary {}",
             f.path.display()
         );
@@ -694,9 +694,19 @@ mod tests {
         std::fs::write(dir.path().join(summary_name), b"").unwrap();
         std::fs::write(dir.path().join("README"), b"").unwrap();
         std::fs::write(dir.path().join("temp.summary"), b"").unwrap();
+        std::fs::create_dir(
+            dir.path()
+                .join("0000000100000002000000000000000300000000.summary"),
+        )
+        .unwrap();
         let files = list_summary_files(dir.path()).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].timeline, 1);
+        let not_dir = dir.path().join(summary_name);
+        assert!(matches!(
+            list_summary_files(&not_dir),
+            Err(SummaryError::Io(_))
+        ));
     }
 
     #[test]
@@ -709,6 +719,7 @@ mod tests {
 
     #[test]
     fn end_to_end_main_fork_only() {
+        crate::pg::backup::test_fixtures::trace_all();
         // Build one summary with two entries: one MAIN fork, one VM fork
         // (forknum=2). The map produced by read_for_range must include the
         // MAIN fork's blocks & exclude the VM fork's.
@@ -743,5 +754,22 @@ mod tests {
             "vm fork must be excluded"
         );
         assert_eq!(m.blocks_for("base/16385/101").unwrap(), None);
+    }
+
+    #[test]
+    fn unused_chunk_is_skipped() {
+        let mut b = SummaryBuilder::new();
+        let (main, inval) = (MAIN_FORK_NUM, INVALID_BLOCK_NUMBER);
+        b.buf
+            .extend_from_slice(&enc_entry(1663, 1, 100, main, inval, 2));
+        // chunk 0 unused, chunk 1 holds offset 5
+        for w in [0u16, 1, 5] {
+            b.buf.extend_from_slice(&w.to_le_bytes());
+        }
+        let f = write_tmp_summary(&b.finish());
+        let mut state = BTreeMap::new();
+        parse_summary_file(f.path(), &mut state).unwrap();
+        let got: Vec<u32> = state.values().next().unwrap().blocks.iter().collect();
+        assert_eq!(got, [BLOCKS_PER_CHUNK + 5]);
     }
 }

@@ -48,7 +48,7 @@ where
             .clone()
             .acquire_owned()
             .await
-            .with_context(|| format!("acquire {} permit", self.label))?;
+            .expect("semaphore never closed");
         self.set.spawn(async move {
             let _permit = permit;
             fut.await

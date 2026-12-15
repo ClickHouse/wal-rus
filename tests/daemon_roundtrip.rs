@@ -195,3 +195,40 @@ async fn client_accepts_walg_bare_reply() {
     assert!(err.to_string().contains("archive not found"), "got: {err}");
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn client_rejects_non_utf8_paths_and_error_replies() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("err.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            if read_message(&mut s).await.is_ok() {
+                s.write_all(&[MessageType::Error as u8]).await.unwrap();
+            }
+        }
+    });
+    let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"\xff"));
+    let to = Duration::from_secs(5);
+    let run = |op| walrus::daemon::client::run(&socket, op, Duration::ZERO, to);
+    let err = run(DaemonOp::WalPush {
+        wal_filepath: bad.clone(),
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("not utf8"), "{err}");
+    let err = run(DaemonOp::WalFetch {
+        name: "000000010000000000000001".into(),
+        dst: bad,
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("not utf8"), "{err}");
+    // zero op timeout disables the deadline
+    let err = run(DaemonOp::Check).await.unwrap_err();
+    assert!(err.to_string().contains("Error"), "{err}");
+    server.abort();
+}

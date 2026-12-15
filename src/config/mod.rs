@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::compression;
 use crate::crypto::{self, DynCrypter};
@@ -125,6 +125,13 @@ impl Settings {
             Some(s) => {
                 let m = compression::Method::from_name(s)
                     .ok_or_else(|| anyhow!("unsupported WALG_COMPRESSION_METHOD={s}"))?;
+                #[cfg(not(all(
+                    feature = "zstd",
+                    feature = "lz4",
+                    feature = "brotli",
+                    feature = "lzma",
+                    feature = "gzip"
+                )))]
                 if !m.is_available() {
                     bail!(
                         "WALG_COMPRESSION_METHOD={s} requires walrus built with the `{}` feature",
@@ -348,7 +355,7 @@ fn split_bucket_prefix(rest: &str) -> (String, String) {
 /// fall back to env honoring every wal-g alias so detection & destination
 /// resolution read the same names: AWS_REGION/WALG_S3_REGION,
 /// AWS_ACCESS_KEY_ID/AWS_ACCESS_KEY, AWS_SECRET_ACCESS_KEY/AWS_SECRET_KEY,
-/// AWS_SESSION_TOKEN, AWS_ENDPOINT_URL/WALG_S3_ENDPOINT, AWS_S3_FORCE_PATH_STYLE
+/// AWS_SESSION_TOKEN, AWS_ENDPOINT_URL/WALG_S3_ENDPOINT
 #[cfg(feature = "s3")]
 fn s3_config(
     vars: &Vars,
@@ -367,30 +374,13 @@ fn s3_config(
         .or_else(|| vars.get("AWS_ENDPOINT_URL"))
         .or_else(|| vars.get("AWS_ENDPOINT"))
         .or_else(|| vars.get("WALG_S3_ENDPOINT"));
-    let force_path_style = match src {
-        Some(c) => c.force_path_style,
-        None => force_path_style(vars, endpoint.is_some())?,
-    };
     Ok(s3::S3Config {
         bucket,
         prefix,
         region,
         creds,
         endpoint,
-        force_path_style,
     })
-}
-
-/// `AWS_S3_FORCE_PATH_STYLE` (wal-g name). Defaults to `endpoint_set` so a
-/// custom endpoint (seaweedfs/ceph) gets path-style addressing without an explicit
-/// flag
-#[cfg(feature = "s3")]
-fn force_path_style(vars: &Vars, endpoint_set: bool) -> Result<bool> {
-    let key = "AWS_S3_FORCE_PATH_STYLE";
-    if vars.contains(key) {
-        return vars.bool(key, endpoint_set);
-    }
-    Ok(endpoint_set)
 }
 
 /// Pick a credential source: inherit `src`, else explicit static env keys,
@@ -515,13 +505,12 @@ fn direct_io_block(vars: &Vars) -> Result<Option<usize>> {
     if !vars.bool("WALG_DIRECT_IO", false)? {
         return Ok(None);
     }
-    if !cfg!(target_os = "linux") {
-        bail!("WALG_DIRECT_IO is only supported on Linux");
-    }
+    ensure!(cfg!(target_os = "linux"), "WALG_DIRECT_IO requires Linux");
     let count = vars.int("WALG_DIRECT_IO_BLOCK_COUNT", 1024)?;
-    if count <= 0 {
-        bail!("WALG_DIRECT_IO_BLOCK_COUNT is expected to be positive but is: {count}");
-    }
+    ensure!(
+        count > 0,
+        "WALG_DIRECT_IO_BLOCK_COUNT is expected to be positive but is: {count}"
+    );
     Ok(Some(count as usize * 4096))
 }
 
@@ -550,10 +539,9 @@ mod tests {
 
     #[cfg(feature = "s3")]
     fn static_creds(c: &s3::S3Config) -> &s3::Credentials {
-        match &c.creds {
-            s3::CredentialSource::Static(cr) => cr,
-            other => panic!("expected static creds, got {other:?}"),
-        }
+        use s3::CredentialSource::Static;
+        let Static(cr) = &c.creds else { panic!() };
+        cr
     }
 
     struct EnvGuard {
@@ -637,22 +625,17 @@ mod tests {
             ("AWS_SESSION_TOKEN", None),
             ("AWS_ENDPOINT_URL", None),
             ("WALG_S3_ENDPOINT", Some("http://seaweedfs:8333")),
-            ("AWS_S3_FORCE_PATH_STYLE", Some("true")),
         ];
         let _g = EnvGuard::new(&vars);
         let src = StorageSettings::Fs { path: "/x".into() };
-        match storage_from_uri(&Vars::default(), "s3://bkt/pre/fix", &src).unwrap() {
-            StorageSettings::S3(c) => {
-                assert_eq!(c.bucket, "bkt");
-                assert_eq!(c.prefix, "pre/fix");
-                assert_eq!(c.region, "eu-west-2");
-                assert_eq!(static_creds(&c).access_key, "AKIA_ALIAS");
-                assert_eq!(static_creds(&c).secret_key, "secret_alias");
-                assert_eq!(c.endpoint.as_deref(), Some("http://seaweedfs:8333"));
-                assert!(c.force_path_style);
-            }
-            other => panic!("expected S3, got {other:?}"),
-        }
+        let s = storage_from_uri(&Vars::default(), "s3://bkt/pre/fix", &src).unwrap();
+        let StorageSettings::S3(c) = s else { panic!() };
+        assert_eq!(c.bucket, "bkt");
+        assert_eq!(c.prefix, "pre/fix");
+        assert_eq!(c.region, "eu-west-2");
+        assert_eq!(static_creds(&c).access_key, "AKIA_ALIAS");
+        assert_eq!(static_creds(&c).secret_key, "secret_alias");
+        assert_eq!(c.endpoint.as_deref(), Some("http://seaweedfs:8333"));
     }
 
     #[test]
@@ -719,17 +702,11 @@ mod tests {
     #[test]
     fn storage_from_uri_file_and_bare_path() {
         let src = StorageSettings::Fs { path: "/x".into() };
-        match storage_from_uri(&Vars::default(), "file:///tmp/dst", &src).unwrap() {
-            StorageSettings::Fs { path } => assert_eq!(path, "/tmp/dst"),
-            #[allow(unreachable_patterns)]
-            other => panic!("expected Fs, got {other:?}"),
-        }
+        let s = storage_from_uri(&Vars::default(), "file:///tmp/dst", &src).unwrap();
+        assert!(matches!(s, StorageSettings::Fs { path } if path == "/tmp/dst"));
         // bare path with no scheme falls back to fs verbatim
-        match storage_from_uri(&Vars::default(), "/var/backups", &src).unwrap() {
-            StorageSettings::Fs { path } => assert_eq!(path, "/var/backups"),
-            #[allow(unreachable_patterns)]
-            other => panic!("expected Fs, got {other:?}"),
-        }
+        let s = storage_from_uri(&Vars::default(), "/var/backups", &src).unwrap();
+        assert!(matches!(s, StorageSettings::Fs { path } if path == "/var/backups"));
     }
 
     #[cfg(feature = "gcs")]
@@ -744,27 +721,21 @@ mod tests {
                 credentials_path: Some("/src/sa.json".into()),
                 endpoint: None,
             });
-            match storage_from_uri(&Vars::default(), "gs://dstb/dst/pre", &src).unwrap() {
-                StorageSettings::Gcs(c) => {
-                    assert_eq!(c.bucket, "dstb");
-                    assert_eq!(c.prefix, "dst/pre");
-                    assert_eq!(c.credentials_path.as_deref(), Some("/src/sa.json"));
-                }
-                other => panic!("expected Gcs, got {other:?}"),
-            }
+            let s = storage_from_uri(&Vars::default(), "gs://dstb/dst/pre", &src).unwrap();
+            let StorageSettings::Gcs(c) = s else { panic!() };
+            assert_eq!(c.bucket, "dstb");
+            assert_eq!(c.prefix, "dst/pre");
+            assert_eq!(c.credentials_path.as_deref(), Some("/src/sa.json"));
         }
         // non-gcs src -> credentials_path falls back to env
         {
             let _g = EnvGuard::new(&[("GOOGLE_APPLICATION_CREDENTIALS", Some("/env/sa.json"))]);
             let src = StorageSettings::Fs { path: "/x".into() };
-            match storage_from_uri(&Vars::default(), "gs://b", &src).unwrap() {
-                StorageSettings::Gcs(c) => {
-                    assert_eq!(c.bucket, "b");
-                    assert_eq!(c.prefix, "");
-                    assert_eq!(c.credentials_path.as_deref(), Some("/env/sa.json"));
-                }
-                other => panic!("expected Gcs, got {other:?}"),
-            }
+            let s = storage_from_uri(&Vars::default(), "gs://b", &src).unwrap();
+            let StorageSettings::Gcs(c) = s else { panic!() };
+            assert_eq!(c.bucket, "b");
+            assert_eq!(c.prefix, "");
+            assert_eq!(c.credentials_path.as_deref(), Some("/env/sa.json"));
         }
     }
 
@@ -788,21 +759,16 @@ mod tests {
                 expires_at: None,
             }),
             endpoint: Some("http://ceph:7480".into()),
-            force_path_style: true,
         });
-        match storage_from_uri(&Vars::default(), "s3://dstb/dst", &src).unwrap() {
-            StorageSettings::S3(c) => {
-                assert_eq!(c.bucket, "dstb");
-                assert_eq!(c.prefix, "dst");
-                assert_eq!(c.region, "ap-south-1");
-                assert_eq!(static_creds(&c).access_key, "AKIASRC");
-                assert_eq!(static_creds(&c).secret_key, "secretsrc");
-                assert_eq!(static_creds(&c).session_token.as_deref(), Some("toksrc"));
-                assert_eq!(c.endpoint.as_deref(), Some("http://ceph:7480"));
-                assert!(c.force_path_style);
-            }
-            other => panic!("expected S3, got {other:?}"),
-        }
+        let s = storage_from_uri(&Vars::default(), "s3://dstb/dst", &src).unwrap();
+        let StorageSettings::S3(c) = s else { panic!() };
+        assert_eq!(c.bucket, "dstb");
+        assert_eq!(c.prefix, "dst");
+        assert_eq!(c.region, "ap-south-1");
+        assert_eq!(static_creds(&c).access_key, "AKIASRC");
+        assert_eq!(static_creds(&c).secret_key, "secretsrc");
+        assert_eq!(static_creds(&c).session_token.as_deref(), Some("toksrc"));
+        assert_eq!(c.endpoint.as_deref(), Some("http://ceph:7480"));
     }
 
     #[cfg(all(feature = "s3", feature = "gcs"))]
@@ -815,10 +781,8 @@ mod tests {
                 ("WALG_S3_PREFIX", None),
                 ("WALG_GS_PREFIX", None),
             ]);
-            match detect_storage(&Vars::default()).unwrap() {
-                StorageSettings::Fs { path } => assert_eq!(path, "/srv/wal"),
-                other => panic!("expected Fs, got {other:?}"),
-            }
+            let s = detect_storage(&Vars::default()).unwrap();
+            assert!(matches!(s, StorageSettings::Fs { path } if path == "/srv/wal"));
         }
         // s3 prefix with credential env
         {
@@ -835,20 +799,14 @@ mod tests {
                 ("AWS_SESSION_TOKEN", None),
                 ("AWS_ENDPOINT_URL", None),
                 ("WALG_S3_ENDPOINT", None),
-                ("AWS_S3_FORCE_PATH_STYLE", None),
             ]);
-            match detect_storage(&Vars::default()).unwrap() {
-                StorageSettings::S3(c) => {
-                    assert_eq!(c.bucket, "mybkt");
-                    assert_eq!(c.prefix, "walg");
-                    assert_eq!(c.region, "us-west-1");
-                    assert_eq!(static_creds(&c).access_key, "AKID");
-                    assert_eq!(static_creds(&c).secret_key, "SEKRIT");
-                    // no endpoint -> path style defaults off
-                    assert!(!c.force_path_style);
-                }
-                other => panic!("expected S3, got {other:?}"),
-            }
+            let s = detect_storage(&Vars::default()).unwrap();
+            let StorageSettings::S3(c) = s else { panic!() };
+            assert_eq!(c.bucket, "mybkt");
+            assert_eq!(c.prefix, "walg");
+            assert_eq!(c.region, "us-west-1");
+            assert_eq!(static_creds(&c).access_key, "AKID");
+            assert_eq!(static_creds(&c).secret_key, "SEKRIT");
         }
         // s3 prefix, no static keys -> IMDS credential source (no network here,
         // the provider only builds its client)
@@ -863,12 +821,9 @@ mod tests {
                 ("AWS_SECRET_KEY", None),
                 ("AWS_EC2_METADATA_DISABLED", None),
             ]);
-            match detect_storage(&Vars::default()).unwrap() {
-                StorageSettings::S3(c) => {
-                    assert!(matches!(c.creds, s3::CredentialSource::Imds(_)));
-                }
-                other => panic!("expected S3, got {other:?}"),
-            }
+            let s = detect_storage(&Vars::default()).unwrap();
+            let StorageSettings::S3(c) = s else { panic!() };
+            assert!(matches!(c.creds, s3::CredentialSource::Imds(_)));
         }
         // s3 prefix, no static keys, IMDS disabled -> error
         {
@@ -892,14 +847,11 @@ mod tests {
                 ("WALG_GS_PREFIX", Some("gs://gbkt/walg/")),
                 ("GOOGLE_APPLICATION_CREDENTIALS", Some("/creds/sa.json")),
             ]);
-            match detect_storage(&Vars::default()).unwrap() {
-                StorageSettings::Gcs(c) => {
-                    assert_eq!(c.bucket, "gbkt");
-                    assert_eq!(c.prefix, "walg");
-                    assert_eq!(c.credentials_path.as_deref(), Some("/creds/sa.json"));
-                }
-                other => panic!("expected Gcs, got {other:?}"),
-            }
+            let s = detect_storage(&Vars::default()).unwrap();
+            let StorageSettings::Gcs(c) = s else { panic!() };
+            assert_eq!(c.bucket, "gbkt");
+            assert_eq!(c.prefix, "walg");
+            assert_eq!(c.credentials_path.as_deref(), Some("/creds/sa.json"));
         }
         // nothing configured -> error
         {
@@ -939,7 +891,6 @@ mod tests {
                     expires_at: None,
                 }),
                 endpoint: None,
-                force_path_style: false,
             }),
             RetryPolicy::default(),
         )
@@ -1070,7 +1021,7 @@ mod tests {
 
     #[cfg(feature = "s3")]
     #[test]
-    fn s3_reads_walg_endpoint_and_force_path_style_names() {
+    fn s3_reads_aws_endpoint_name() {
         let _g = EnvGuard::new(&[
             ("WALG_FILE_PREFIX", None),
             ("WALG_GS_PREFIX", None),
@@ -1078,18 +1029,13 @@ mod tests {
             ("AWS_ENDPOINT_URL", None),
             ("WALG_S3_ENDPOINT", None),
             ("AWS_ENDPOINT", Some("http://seaweedfs:8333")),
-            ("AWS_S3_FORCE_PATH_STYLE", Some("true")),
             ("AWS_REGION", Some("us-east-1")),
             ("AWS_ACCESS_KEY_ID", Some("k")),
             ("AWS_SECRET_ACCESS_KEY", Some("s")),
         ]);
-        match detect_storage(&Vars::default()).unwrap() {
-            StorageSettings::S3(c) => {
-                assert_eq!(c.endpoint.as_deref(), Some("http://seaweedfs:8333"));
-                assert!(c.force_path_style);
-            }
-            other => panic!("expected S3, got {other:?}"),
-        }
+        let s = detect_storage(&Vars::default()).unwrap();
+        let StorageSettings::S3(c) = s else { panic!() };
+        assert_eq!(c.endpoint.as_deref(), Some("http://seaweedfs:8333"));
     }
 
     #[test]
@@ -1130,6 +1076,19 @@ mod tests {
         assert!(storage_from_uri(&Vars::default(), "s3://b/p", &src).is_err());
     }
 
+    #[cfg(not(feature = "zstd"))]
+    #[test]
+    fn compression_without_feature_is_error() {
+        let _g = EnvGuard::new(&[
+            ("WALG_FILE_PREFIX", Some("/tmp/walrus-resolve")),
+            ("WALG_S3_PREFIX", None),
+            ("WALG_GS_PREFIX", None),
+            ("WALG_COMPRESSION_METHOD", Some("zstd")),
+        ]);
+        let err = Settings::resolve(&Vars::default(), None).unwrap_err();
+        assert!(err.to_string().contains("`zstd` feature"), "{err}");
+    }
+
     #[cfg(not(feature = "gcs"))]
     #[test]
     fn gcs_without_feature_is_error_not_fallthrough() {
@@ -1142,5 +1101,50 @@ mod tests {
         assert!(err.to_string().contains("`gcs` feature"), "{err}");
         let src = StorageSettings::Fs { path: "/x".into() };
         assert!(storage_from_uri(&Vars::default(), "gs://b/p", &src).is_err());
+    }
+
+    #[test]
+    fn resolve_compression_direct_io_and_prefetch_dir() {
+        let resolve = |extra: &[(&str, Option<&str>)]| {
+            let mut vars = vec![
+                ("WALG_FILE_PREFIX", Some("/tmp/walrus-resolve")),
+                ("WALG_S3_PREFIX", None),
+                ("WALG_GS_PREFIX", None),
+                ("WALG_COMPRESSION_METHOD", None),
+                ("WALG_DIRECT_IO", None),
+                ("WALG_DIRECT_IO_BLOCK_COUNT", None),
+                ("WALG_PREFETCH_DIR", Some("")),
+            ];
+            vars.extend_from_slice(extra);
+            let _g = EnvGuard::new(&vars);
+            Settings::resolve(&Vars::default(), None)
+        };
+        let s = resolve(&[]).unwrap();
+        assert_eq!(s.compression, compression::Method::default());
+        let s = resolve(&[("WALG_COMPRESSION_METHOD", Some("none"))]).unwrap();
+        assert_eq!(s.compression, compression::Method::None);
+        assert_eq!(s.direct_io_block, None);
+        assert_eq!(s.prefetch_dir, None);
+        let s = resolve(&[
+            ("WALG_DIRECT_IO", Some("true")),
+            ("WALG_PREFETCH_DIR", Some("/p")),
+        ]);
+        if cfg!(target_os = "linux") {
+            let s = s.unwrap();
+            assert_eq!(s.direct_io_block, Some(1024 * 4096));
+            assert_eq!(s.prefetch_dir.as_deref(), Some(std::path::Path::new("/p")));
+        } else {
+            let err = s.unwrap_err();
+            assert!(err.to_string().contains("requires Linux"), "{err}");
+        }
+        for bad in [
+            [("WALG_COMPRESSION_METHOD", Some("bogus"))].as_slice(),
+            &[
+                ("WALG_DIRECT_IO", Some("on")),
+                ("WALG_DIRECT_IO_BLOCK_COUNT", Some("0")),
+            ],
+        ] {
+            assert!(resolve(bad).is_err(), "{bad:?}");
+        }
     }
 }

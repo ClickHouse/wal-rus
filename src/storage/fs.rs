@@ -157,7 +157,7 @@ async fn walk(dir: &Path, root: &Path, out: &mut Vec<ObjectMeta>) -> Result<()> 
                 let meta = entry.metadata().await?;
                 let key = path
                     .strip_prefix(root)
-                    .map_err(|e| StorageError::InvalidResponse(e.to_string()))?
+                    .expect("walk stays under root")
                     .to_string_lossy()
                     .into_owned();
                 out.push(ObjectMeta {
@@ -200,10 +200,10 @@ mod tests {
     async fn missing_get() {
         let dir = tempfile::tempdir().unwrap();
         let s = FsStorage::new(dir.path()).unwrap();
-        match s.get("nope").await {
-            Err(StorageError::NotFound(_)) => {}
-            other => panic!("expected NotFound, got {:?}", other.err()),
-        }
+        assert!(matches!(
+            s.get("nope").await,
+            Err(StorageError::NotFound(_))
+        ));
     }
 
     #[tokio::test]
@@ -246,20 +246,20 @@ mod tests {
         assert_eq!(buf, b"payload");
 
         let missing = src.copy_source("nope").unwrap();
-        match dst.copy_within(&missing, "x").await {
-            Err(StorageError::NotFound(_)) => {}
-            other => panic!("expected NotFound, got {:?}", other.err()),
-        }
+        assert!(matches!(
+            dst.copy_within(&missing, "x").await,
+            Err(StorageError::NotFound(_))
+        ));
 
         let mismatched = CopySource {
             backend: "s3:other".into(),
             bucket: "b".into(),
             key: "k".into(),
         };
-        match dst.copy_within(&mismatched, "x").await {
-            Err(StorageError::Unimplemented(_)) => {}
-            other => panic!("expected Unimplemented, got {:?}", other.err()),
-        }
+        assert!(matches!(
+            dst.copy_within(&mismatched, "x").await,
+            Err(StorageError::Unimplemented(_))
+        ));
     }
 
     #[tokio::test]
@@ -270,5 +270,22 @@ mod tests {
         s.put("k", reader(b"v"), None).await.unwrap();
         s.delete("k").await.unwrap();
         assert!(!s.exists("k").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn list_skips_symlinks_and_errors_on_file_as_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStorage::new(dir.path()).unwrap();
+        s.put("a", reader(b"x"), None).await.unwrap();
+        std::os::unix::fs::symlink(dir.path().join("a"), dir.path().join("link")).unwrap();
+        let keys: Vec<String> = s
+            .list("")
+            .await
+            .unwrap()
+            .map(|r| r.unwrap().key)
+            .collect()
+            .await;
+        assert_eq!(keys, ["a"]);
+        assert!(s.list("a/").await.is_err());
     }
 }

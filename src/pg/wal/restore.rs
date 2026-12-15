@@ -38,19 +38,10 @@ pub async fn handle(
             continue;
         }
         for g in &t.gaps {
-            // Re-expand the gap into the explicit segments between `from` (the
-            // last present segment before the gap) and `to` (the next present
-            // segment after the gap)
-            let Ok(from) = SegmentName::parse(&g.from) else {
-                continue;
-            };
-            let mut probe = from.next(seg_size);
-            // Walk while we have not yet caught up to `to`
-            let to_seg = SegmentName::parse(&g.to).ok();
+            // Re-expand the gap into the `missing` segments after `from`, the
+            // last present segment before the gap
+            let mut probe = SegmentName::parse(&g.from)?.next(seg_size);
             for _ in 0..g.missing {
-                if Some(probe) == to_seg {
-                    break;
-                }
                 missing.push(probe);
                 probe = probe.next(seg_size);
             }
@@ -58,11 +49,11 @@ pub async fn handle(
     }
 
     if missing.is_empty() {
-        tracing::info!(target = "wal_restore", "no missing segments to restore");
+        tracing::info!(target: "wal_restore", "no missing segments to restore");
         return Ok(());
     }
     tracing::info!(
-        target = "wal_restore",
+        target: "wal_restore",
         "restoring {} segment(s) into {}",
         missing.len(),
         dst.display()
@@ -75,8 +66,8 @@ pub async fn handle(
         "restore",
         |(name, res): (String, Result<()>)| {
             match res {
-                Ok(()) => tracing::info!(target = "wal_restore", "restored {name}"),
-                Err(e) => tracing::warn!(target = "wal_restore", "skip {name}: {e:#}"),
+                Ok(()) => tracing::info!(target: "wal_restore", "restored {name}"),
+                Err(e) => tracing::warn!(target: "wal_restore", "skip {name}: {e:#}"),
             }
             Ok(())
         },
@@ -100,4 +91,41 @@ pub async fn handle(
     }
     tasks.join().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pg::backup::test_fixtures::{fs_store, put_wal_segment, trace_all};
+
+    #[tokio::test]
+    async fn restores_gap_listed_missing_but_fetchable() {
+        trace_all();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let s = fs_store(&root);
+        put_wal_segment(&s, "000000010000000000000001").await;
+        put_wal_segment(&s, "000000010000000000000003").await;
+        // list skips symlinks, get follows them: seg 2 reads as a gap yet fetches
+        let wal = root.join("wal_005");
+        std::fs::write(dir.path().join("seg2"), b"two").unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("seg2"),
+            wal.join("000000010000000000000002"),
+        )
+        .unwrap();
+        let dst = dir.path().join("restore");
+        handle(&Settings::default(), s.clone(), &dst, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(dst.join("000000010000000000000002")).unwrap(),
+            b"two"
+        );
+
+        let settings = Settings::default();
+        let blocked = dst.join("000000010000000000000002");
+        let e = handle(&settings, s, &blocked, None).await.unwrap_err();
+        assert!(e.to_string().starts_with("create_dir_all"), "{e}");
+    }
 }

@@ -711,44 +711,42 @@ async fn wal_receive_archives_segment_against_live_pg() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
+    let has_seg = |entries: &[String]| {
+        entries.iter().any(|e| {
+            std::path::Path::new(e)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.split('.').next())
+                .is_some_and(|stem| stem.len() == 24 && stem.chars().all(|c| c.is_ascii_hexdigit()))
+        })
+    };
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut entries = Vec::new();
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && !has_seg(&entries) {
         // Surface a fast receive-task crash rather than waiting out the full
         // deadline for a connection that died on auth
-        if receive_task.is_finished() {
-            let r = (&mut receive_task).await;
-            panic!("wal-receive task exited early: {r:?}");
-        }
-        let wal_root = storage_dir.join("wal_005");
-        if wal_root.exists() {
-            entries = walkdir(&wal_root);
-            if !entries.is_empty() {
-                break;
-            }
-        }
+        assert!(
+            !receive_task.is_finished(),
+            "wal-receive task exited early: {:?}",
+            (&mut receive_task).await
+        );
+        entries = walkdir(&storage_dir.join("wal_005"));
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     let archive_state = walkdir(&archive_dir);
-    receive_task.abort();
-
     assert!(
-        !entries.is_empty(),
-        "wal-receive did not archive any segment within 45s; \
+        has_seg(&entries),
+        "wal-receive did not archive a segment within 45s; \
          archive_dir contents={archive_state:?}, storage_dir={storage_dir:?}"
     );
-    let has_seg = entries.iter().any(|e| {
-        std::path::Path::new(e)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.split('.').next())
-            .map(|stem| stem.len() == 24 && stem.chars().all(|c| c.is_ascii_hexdigit()))
-            .unwrap_or(false)
-    });
-    assert!(
-        has_seg,
-        "no 24-hex-char WAL segment in archive entries: {entries:?}"
-    );
+
+    // A segment upload means the receive loop is polling its signal handler,
+    // so SIGTERM takes the graceful stop path instead of killing the process
+    assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+    receive_task
+        .await
+        .unwrap()
+        .expect("wal-receive stops cleanly on SIGTERM");
 }
 
 fn walkdir(root: &std::path::Path) -> Vec<String> {

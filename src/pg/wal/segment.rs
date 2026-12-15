@@ -239,4 +239,17 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn configure_applies_or_rejects_wal_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |v: &str| {
+            let env = dir.path().join("c.env");
+            std::fs::write(&env, format!("WALG_PG_WAL_SIZE={v}\n")).unwrap();
+            crate::config::Vars::load(&env).unwrap()
+        };
+        assert!(configure(&load("sixteen")).is_err());
+        // default size: other tests read the process-wide value concurrently
+        configure(&load("16")).unwrap();
+    }
 }

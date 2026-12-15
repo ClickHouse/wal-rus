@@ -75,15 +75,6 @@ pub struct IncrementHeader {
     pub blocks: Vec<u32>,
 }
 
-impl IncrementHeader {
-    /// Compute total on-disk size: 4 (magic) + 8 (size) + 4 (count) +
-    /// N*4 (block nos) + N*8192 (page bodies)
-    pub fn total_size(&self) -> u64 {
-        let n = self.blocks.len() as u64;
-        4 + 8 + 4 + n * 4 + n * PG_PAGE_SIZE
-    }
-}
-
 /// Decoded native INCREMENTAL header (everything except page bodies)
 #[derive(Debug, Clone)]
 pub struct NativeIncrementHeader {
@@ -91,27 +82,6 @@ pub struct NativeIncrementHeader {
     /// `truncation_block_length * BLCKSZ` after apply
     pub truncation_block_length: u32,
     pub blocks: Vec<u32>,
-}
-
-impl NativeIncrementHeader {
-    /// Per postgres `GetIncrementalHeaderSize`: 3 * u32 + N * u32, padded to
-    /// BLCKSZ only when `N > 0` and not already a multiple of BLCKSZ
-    pub fn header_size_padded(&self) -> u64 {
-        let raw = 12 + (self.blocks.len() as u64) * 4;
-        if self.blocks.is_empty() {
-            return raw;
-        }
-        let rem = raw % PG_PAGE_SIZE;
-        if rem == 0 {
-            raw
-        } else {
-            raw + (PG_PAGE_SIZE - rem)
-        }
-    }
-
-    pub fn total_size(&self) -> u64 {
-        self.header_size_padded() + (self.blocks.len() as u64) * PG_PAGE_SIZE
-    }
 }
 
 // ─── wi1 reader / writer ────────────────────────────────────────────────────
@@ -363,23 +333,21 @@ mod tests {
     // ─── native (PG17) ──────────────────────────────────────────────────────
 
     #[test]
-    fn native_header_padding_aligned_to_blcksz() {
-        // 1 block: raw = 12 + 4 = 16 bytes, padded to 8192
-        let h = NativeIncrementHeader {
-            truncation_block_length: 5,
-            blocks: vec![3],
-        };
-        assert_eq!(h.header_size_padded(), PG_PAGE_SIZE);
-        assert_eq!(h.total_size(), PG_PAGE_SIZE + PG_PAGE_SIZE);
+    fn native_header_exactly_one_page_has_no_padding() {
+        // 12 + 2045 * 4 = 8192: header fills a page, no pad written or read
+        let blocks: Vec<u32> = (0..2045).collect();
+        let mut inc = Vec::new();
+        write_native_increment_header(&mut inc, 9, &blocks).unwrap();
+        assert_eq!(inc.len() as u64, PG_PAGE_SIZE);
+        let h = read_native_after_magic(&inc[4..]).unwrap();
+        assert_eq!((h.truncation_block_length, h.blocks), (9, blocks));
+    }
 
-        // 0 blocks: header stays at raw 12 bytes (matches postgres
-        // `GetIncrementalHeaderSize` "keep it small")
-        let h = NativeIncrementHeader {
-            truncation_block_length: 5,
-            blocks: vec![],
-        };
-        assert_eq!(h.header_size_padded(), 12);
-        assert_eq!(h.total_size(), 12);
+    #[test]
+    fn apply_rejects_unknown_wi_version() {
+        let mut target = Cursor::new(Vec::new());
+        let err = apply_increment_in_place(&mut Cursor::new(*b"wi2\x55"), &mut target);
+        assert!(matches!(err, Err(IncrementError::UnknownVersion(b'2'))));
     }
 
     #[test]

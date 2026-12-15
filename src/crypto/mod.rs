@@ -87,16 +87,24 @@ pub fn forbid_pgp(vars: &crate::config::Vars) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(not(feature = "libsodium"))]
     #[test]
-    fn pgp_env_is_rejected() {
-        // SAFETY: tests serialize on env in the same process; set + clean up
-        unsafe {
-            std::env::set_var("WALG_PGP_KEY", "...");
-        }
-        let r = forbid_pgp(&crate::config::Vars::default());
-        unsafe {
-            std::env::remove_var("WALG_PGP_KEY");
-        }
-        assert!(r.is_err(), "WALG_PGP_KEY must surface as a hard error");
+    fn libsodium_key_without_feature_is_error() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "WALG_LIBSODIUM_KEY=k\n").unwrap();
+        let vars = crate::config::Vars::load(file.path()).unwrap();
+        let err = resolve(&vars).err().unwrap();
+        assert!(err.to_string().contains("`libsodium` feature"), "{err}");
+    }
+
+    #[test]
+    fn pgp_key_is_rejected() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "WALG_PGP_KEY=...\n").unwrap();
+        let vars = crate::config::Vars::load(file.path()).unwrap();
+        assert!(
+            forbid_pgp(&vars).is_err(),
+            "WALG_PGP_KEY must surface as a hard error"
+        );
     }
 }

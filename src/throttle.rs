@@ -99,4 +99,23 @@ mod tests {
             "expected ~2s, got {elapsed:?}"
         );
     }
+
+    /// Reader failing every read
+    struct Fail;
+
+    impl AsyncRead for Fail {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Err(std::io::Error::other("boom")))
+        }
+    }
+
+    #[tokio::test]
+    async fn inner_error_passes_through_throttle() {
+        let mut r = RateLimited::new(Fail, 1 << 20);
+        assert!(r.read_to_end(&mut Vec::new()).await.is_err());
+    }
 }

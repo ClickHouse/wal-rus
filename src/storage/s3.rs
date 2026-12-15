@@ -4,8 +4,8 @@
 //!
 //! Env vars: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN,
 //! AWS_REGION (default us-east-1), endpoint from AWS_ENDPOINT_URL / AWS_ENDPOINT
-//! / WALG_S3_ENDPOINT, path-style from AWS_S3_FORCE_PATH_STYLE. Without static
-//! keys, credentials come from the EC2 metadata service (see [`super::creds`])
+//! / WALG_S3_ENDPOINT, path-style on custom endpoints. Without static keys,
+//! credentials come from the EC2 metadata service (see [`super::creds`])
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -16,8 +16,9 @@ use bytes::{Bytes, BytesMut};
 use futures::{StreamExt, TryStreamExt, stream};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use quick_xml::Reader;
-use quick_xml::events::Event;
-use reqwest::Client;
+use quick_xml::escape::resolve_predefined_entity;
+use quick_xml::events::{BytesRef, Event};
+use reqwest::{Client, Method};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -26,8 +27,7 @@ use url::Url;
 
 pub use super::creds::{CredentialSource, Credentials, ImdsProvider};
 use super::{
-    AsyncReader, CopySource, ObjectMeta, ObjectStream, PutIfAbsentOutcome, Result, Storage,
-    StorageError, UploadBody,
+    AsyncReader, CopySource, ObjectMeta, ObjectStream, Result, Storage, StorageError, UploadBody,
 };
 use crate::retry::{RetryPolicy, with_retry};
 use crate::time::Timestamp;
@@ -65,7 +65,6 @@ pub struct S3Config {
     pub region: String,
     pub creds: CredentialSource,
     pub endpoint: Option<String>,
-    pub force_path_style: bool,
 }
 
 pub struct S3Storage {
@@ -87,8 +86,7 @@ impl S3Storage {
             .connect_timeout(crate::storage::CONNECT_TIMEOUT)
             .read_timeout(crate::storage::READ_TIMEOUT)
             .pool_idle_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| StorageError::Config(e.to_string()))?;
+            .build()?;
         let base = build_base_url(&cfg);
         Ok(Self {
             cfg,
@@ -162,7 +160,7 @@ impl S3Storage {
 
     async fn signed_request(
         &self,
-        method: &str,
+        method: Method,
         key_path: &str,
         query: &[(&str, &str)],
         body: Bytes,
@@ -173,18 +171,13 @@ impl S3Storage {
         let signed = s3_signing_headers(
             &creds,
             &self.cfg.region,
-            method,
+            method.as_str(),
             url.as_str(),
             extra_headers,
             SystemTime::now(),
         )?;
 
-        let mut req = self.client.request(
-            method
-                .parse()
-                .map_err(|_| StorageError::Config(format!("bad method {method}")))?,
-            url,
-        );
+        let mut req = self.client.request(method, url);
         // headers we set and sign; host is derived from the URI by the signer
         // and set on the wire by reqwest, so it isn't threaded through here
         for (k, v) in extra_headers {
@@ -202,7 +195,7 @@ impl S3Storage {
 
     async fn put_single(&self, key: &str, body: Bytes) -> Result<()> {
         let resp = self
-            .signed_request("PUT", &self.full_key(key), &[], body, &[])
+            .signed_request(Method::PUT, &self.full_key(key), &[], body, &[])
             .await?;
         check_status(resp).await?;
         Ok(())
@@ -216,27 +209,6 @@ impl S3Storage {
             async move { self.put_single(key, body).await }
         })
         .await
-    }
-
-    /// One conditional (create-if-absent) PUT of an already-buffered body.
-    async fn put_if_absent_once(&self, key: &str, body: Bytes) -> Result<PutIfAbsentOutcome> {
-        let resp = self
-            .signed_request(
-                "PUT",
-                &self.full_key(key),
-                &[],
-                body,
-                &[("if-none-match", "*")],
-            )
-            .await?;
-        if matches!(
-            resp.status(),
-            reqwest::StatusCode::PRECONDITION_FAILED | reqwest::StatusCode::CONFLICT
-        ) {
-            return Ok(PutIfAbsentOutcome::AlreadyExists);
-        }
-        check_status(resp).await?;
-        Ok(PutIfAbsentOutcome::Created)
     }
 
     /// PUT one already-buffered part, retrying transients in place (the buffer
@@ -253,7 +225,7 @@ impl S3Storage {
         with_retry(&self.retry_policy, StorageError::is_transient, || async {
             let resp = self
                 .signed_request(
-                    "PUT",
+                    Method::PUT,
                     key_full,
                     &[
                         ("partNumber", part_no_str.as_str()),
@@ -279,7 +251,7 @@ impl S3Storage {
         // initiate
         let init_resp = self
             .signed_request(
-                "POST",
+                Method::POST,
                 &self.full_key(key),
                 &[("uploads", "")],
                 Bytes::new(),
@@ -326,13 +298,8 @@ impl S3Storage {
 
             // Acquire before spawning so reading backpressures once the budget
             // is exhausted, capping resident part buffers
-            let permit = match self.part_permits.clone().acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => {
-                    read_result = Err(StorageError::Config("part permit pool closed".into()));
-                    break;
-                }
-            };
+            let permit = (self.part_permits.clone().acquire_owned().await)
+                .expect("part permit pool never closed");
             let ctx = ctx.clone();
             let key_full = key_full.clone();
             let upload_id = upload_id.clone();
@@ -356,16 +323,10 @@ impl S3Storage {
         let mut first_err = read_result.err();
         if first_err.is_none() {
             while let Some(joined) = join.join_next().await {
-                match joined {
-                    Ok(Ok(pe)) => parts.push(pe),
-                    Ok(Err(e)) => {
+                match joined.expect("part task panicked") {
+                    Ok(pe) => parts.push(pe),
+                    Err(e) => {
                         first_err = Some(e);
-                        break;
-                    }
-                    Err(je) => {
-                        first_err = Some(StorageError::Transport(format!(
-                            "multipart part task: {je}"
-                        )));
                         break;
                     }
                 }
@@ -389,7 +350,7 @@ impl S3Storage {
         xml.push_str("</CompleteMultipartUpload>");
         let resp = self
             .signed_request(
-                "POST",
+                Method::POST,
                 &self.full_key(key),
                 &[("uploadId", upload_id.as_str())],
                 Bytes::from(xml),
@@ -403,7 +364,7 @@ impl S3Storage {
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
         let resp = self
             .signed_request(
-                "DELETE",
+                Method::DELETE,
                 &self.full_key(key),
                 &[("uploadId", upload_id)],
                 Bytes::new(),
@@ -429,34 +390,10 @@ impl Storage for S3Storage {
         }
     }
 
-    async fn put_if_absent(
-        &self,
-        key: &str,
-        body: AsyncReader,
-        size_hint: Option<u64>,
-    ) -> Result<PutIfAbsentOutcome> {
-        // A conditional PUT needs a rewindable body and bypasses the multipart
-        // manager, so buffer it. WAL segments compress well under the multipart
-        // threshold; a body over it is rejected rather than silently split (a
-        // multipart create-if-absent write is not atomic).
-        let UploadBody::Buffered(body) =
-            UploadBody::read(body, size_hint, MULTIPART_THRESHOLD).await?
-        else {
-            return Err(StorageError::Config(format!(
-                "put_if_absent body exceeds single-PUT limit {MULTIPART_THRESHOLD} B"
-            )));
-        };
-        with_retry(&self.retry_policy, StorageError::is_transient, || {
-            let body = body.clone();
-            async move { self.put_if_absent_once(key, body).await }
-        })
-        .await
-    }
-
     async fn get(&self, key: &str) -> Result<AsyncReader> {
         let resp = with_retry(&self.retry_policy, StorageError::is_transient, || async {
             let resp = self
-                .signed_request("GET", &self.full_key(key), &[], Bytes::new(), &[])
+                .signed_request(Method::GET, &self.full_key(key), &[], Bytes::new(), &[])
                 .await?;
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return Err(StorageError::NotFound(key.to_string()));
@@ -473,7 +410,7 @@ impl Storage for S3Storage {
     async fn exists(&self, key: &str) -> Result<bool> {
         with_retry(&self.retry_policy, StorageError::is_transient, || async {
             let resp = self
-                .signed_request("HEAD", &self.full_key(key), &[], Bytes::new(), &[])
+                .signed_request(Method::HEAD, &self.full_key(key), &[], Bytes::new(), &[])
                 .await?;
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return Ok(false);
@@ -513,7 +450,9 @@ impl Storage for S3Storage {
                     ];
                     let q = if token.is_empty() { &q[..2] } else { &q[..] };
                     let page = with_retry(&retry_policy, StorageError::is_transient, || async {
-                        let resp = s.signed_request("GET", "", q, Bytes::new(), &[]).await?;
+                        let resp = s
+                            .signed_request(Method::GET, "", q, Bytes::new(), &[])
+                            .await?;
                         Ok(check_status(resp).await?.text().await?)
                     })
                     .await;
@@ -542,7 +481,7 @@ impl Storage for S3Storage {
     async fn delete(&self, key: &str) -> Result<()> {
         with_retry(&self.retry_policy, StorageError::is_transient, || async {
             let resp = self
-                .signed_request("DELETE", &self.full_key(key), &[], Bytes::new(), &[])
+                .signed_request(Method::DELETE, &self.full_key(key), &[], Bytes::new(), &[])
                 .await?;
             let st = resp.status();
             if st.is_success() || st == reqwest::StatusCode::NOT_FOUND {
@@ -577,7 +516,7 @@ impl Storage for S3Storage {
         with_retry(&self.retry_policy, StorageError::is_transient, || async {
             let resp = self
                 .signed_request(
-                    "PUT",
+                    Method::PUT,
                     &self.full_key(dst_key),
                     &[],
                     Bytes::new(),
@@ -614,14 +553,7 @@ fn copy_object_result(body: &str) -> Result<()> {
 
 fn build_base_url(cfg: &S3Config) -> String {
     if let Some(ep) = &cfg.endpoint {
-        let ep = ep.trim_end_matches('/');
-        if cfg.force_path_style {
-            format!("{}/{}", ep, cfg.bucket)
-        } else {
-            // virtual-host style on custom endpoint: prepend bucket
-            // most setups (seaweedfs, ceph) want path-style; default conservatively path
-            format!("{}/{}", ep, cfg.bucket)
-        }
+        format!("{}/{}", ep.trim_end_matches('/'), cfg.bucket)
     } else {
         format!("https://{}.s3.{}.amazonaws.com", cfg.bucket, cfg.region)
     }
@@ -688,12 +620,9 @@ fn s3_signing_headers(
         .collect::<Vec<_>>()
         .join(";");
 
-    // already single-encoded by build_url; sort query params by encoded string
-    let canonical_uri = if parsed.path().is_empty() {
-        "/"
-    } else {
-        parsed.path()
-    };
+    // already single-encoded by build_url, http(s) URLs always carry a path;
+    // sort query params by encoded string
+    let canonical_uri = parsed.path();
     let canonical_query = match parsed.query() {
         Some(q) if !q.is_empty() => {
             let mut parts: Vec<&str> = q.split('&').collect();
@@ -752,12 +681,16 @@ async fn check_status(resp: reqwest::Response) -> Result<reqwest::Response> {
     }
 }
 
-/// Resolve XML entities. quick-xml text events carry the escaped source, so
-/// unescaping is explicit.
-fn decode_text(t: &quick_xml::events::BytesText) -> Result<String> {
-    let unescaped = quick_xml::escape::unescape(t)
-        .map_err(|e| StorageError::InvalidResponse(format!("xml unescape: {e}")))?;
-    Ok(unescaped.into_owned())
+/// Decode a reference such as `&amp;` or `&#38;`. quick-xml emits references
+/// separately from surrounding text.
+fn resolve_ref(r: &BytesRef) -> Result<String> {
+    let bad = || StorageError::InvalidResponse(format!("xml reference &{};", &**r));
+    match r.resolve_char_ref().map_err(|_| bad())? {
+        Some(c) => Ok(c.to_string()),
+        None => resolve_predefined_entity(r)
+            .map(str::to_string)
+            .ok_or_else(bad),
+    }
 }
 
 /// Text of the first element whose local name matches `tag`. Used for the
@@ -768,7 +701,7 @@ fn first_tag_text(xml: &str, tag: &str) -> Option<String> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) if e.local_name().as_ref() == tag => capture = true,
-            Ok(Event::Text(t)) if capture => return decode_text(&t).ok(),
+            Ok(Event::Text(t)) if capture => return Some(t.to_string()),
             Ok(Event::End(e)) if e.local_name().as_ref() == tag => capture = false,
             Ok(Event::Eof) | Err(_) => return None,
             _ => {}
@@ -776,7 +709,7 @@ fn first_tag_text(xml: &str, tag: &str) -> Option<String> {
     }
 }
 
-/// Field currently being read; selects where the next `Text` event lands.
+/// Field currently being read; selects where its accumulated text lands.
 #[derive(Clone, Copy, PartialEq)]
 enum ListField {
     None,
@@ -795,6 +728,7 @@ fn parse_list_v2(xml: &str, strip_prefix: &str) -> Result<(Vec<ObjectMeta>, Opti
 
     let mut in_contents = false;
     let mut field = ListField::None;
+    let mut text = String::new();
     let mut key = String::new();
     let mut size: u64 = 0;
     let mut last_modified = None;
@@ -805,35 +739,37 @@ fn parse_list_v2(xml: &str, strip_prefix: &str) -> Result<(Vec<ObjectMeta>, Opti
             .map_err(|e| StorageError::InvalidResponse(format!("list xml: {e}")))?
         {
             Event::Eof => break,
-            Event::Start(e) => match e.local_name().as_ref() {
-                "Contents" => {
-                    in_contents = true;
-                    key.clear();
-                    size = 0;
-                    last_modified = None;
-                }
-                "Key" if in_contents => field = ListField::Key,
-                "Size" if in_contents => field = ListField::Size,
-                "LastModified" if in_contents => field = ListField::LastModified,
-                "IsTruncated" => field = ListField::IsTruncated,
-                "NextContinuationToken" => field = ListField::NextToken,
-                _ => {}
-            },
-            Event::Text(t) if field != ListField::None => {
-                let txt = decode_text(&t)?;
-                let txt = txt.trim();
-                match field {
-                    ListField::Key => key = txt.to_string(),
-                    ListField::Size => size = txt.parse().unwrap_or(0),
-                    ListField::LastModified => {
-                        last_modified = txt.parse().ok();
+            Event::Start(e) => {
+                text.clear();
+                match e.local_name().as_ref() {
+                    "Contents" => {
+                        in_contents = true;
+                        key.clear();
+                        size = 0;
+                        last_modified = None;
                     }
-                    ListField::IsTruncated => truncated = txt == "true",
-                    ListField::NextToken if !txt.is_empty() => next_token = Some(txt.to_string()),
+                    "Key" if in_contents => field = ListField::Key,
+                    "Size" if in_contents => field = ListField::Size,
+                    "LastModified" if in_contents => field = ListField::LastModified,
+                    "IsTruncated" => field = ListField::IsTruncated,
+                    "NextContinuationToken" => field = ListField::NextToken,
                     _ => {}
                 }
             }
+            Event::Text(t) => text.push_str(&t),
+            Event::GeneralRef(r) => text.push_str(&resolve_ref(&r)?),
             Event::End(e) => {
+                let txt = text.trim();
+                match field {
+                    ListField::None => {}
+                    ListField::Key => key = txt.to_string(),
+                    ListField::Size => size = txt.parse().unwrap_or(0),
+                    ListField::LastModified => last_modified = txt.parse().ok(),
+                    ListField::IsTruncated => truncated = txt == "true",
+                    ListField::NextToken => {
+                        next_token = Some(txt.to_string()).filter(|t| !t.is_empty())
+                    }
+                }
                 if e.local_name().as_ref() == "Contents" {
                     in_contents = false;
                     let trimmed = if strip_prefix.is_empty() {
@@ -884,8 +820,23 @@ mod tests {
             region: TEST_REGION.into(),
             creds: CredentialSource::Static(test_creds()),
             endpoint: None,
-            force_path_style: false,
         }
+    }
+
+    /// Path-style client against mock `base`, `attempts` tries `delay_ms` apart
+    fn mock_client(base: String, attempts: u32, delay_ms: u64) -> S3Storage {
+        let cfg = S3Config {
+            endpoint: Some(base),
+            ..test_cfg()
+        };
+        let delay = Duration::from_millis(delay_ms);
+        let policy = RetryPolicy {
+            max_attempts: attempts,
+            base_delay: delay,
+            max_delay: delay,
+            jitter: false,
+        };
+        S3Storage::with_retry_policy(cfg, policy).unwrap()
     }
 
     #[test]
@@ -922,7 +873,6 @@ mod tests {
     fn build_url_bakes_path_and_query() {
         let mut cfg = test_cfg();
         cfg.endpoint = Some("http://127.0.0.1:9000".into());
-        cfg.force_path_style = true;
         let s = S3Storage::new(cfg).unwrap();
         let u = s
             .build_url(
@@ -1023,10 +973,10 @@ mod tests {
         assert!(copy_object_result("<CopyObjectResult><ETag>x</ETag></CopyObjectResult>").is_ok());
         // whitespace keep-alive prefix before result is fine
         assert!(copy_object_result("\n\n<CopyObjectResult/>").is_ok());
-        match copy_object_result("<Error><Code>InternalError</Code></Error>") {
-            Err(StorageError::Http { status: 500, .. }) => {}
-            other => panic!("expected Http 500, got {:?}", other.err()),
-        }
+        assert!(matches!(
+            copy_object_result("<Error><Code>InternalError</Code></Error>"),
+            Err(StorageError::Http { status: 500, .. })
+        ));
     }
 
     /// Golden Authorization values captured from `aws-sigv4` before the
@@ -1138,10 +1088,10 @@ mod tests {
                         return Resp::new(503).body(b"<Error/>".to_vec());
                     }
                     // late parts of an aborted upload must not resurrect it
-                    let id = req.query("uploadId").unwrap();
-                    if let Some(parts) = u.lock().unwrap().get_mut(id) {
+                    let id = req.query("uploadId").unwrap().to_string();
+                    u.lock().unwrap().entry(id).and_modify(|parts| {
                         parts.insert(part, req.body.clone());
-                    }
+                    });
                     Resp::new(200).header("etag", &format!("\"etag-{part}\""))
                 }
                 "PUT" if req.headers.contains_key("x-amz-copy-source") => {
@@ -1231,35 +1181,15 @@ mod tests {
                     u.lock().unwrap().remove(req.query("uploadId").unwrap());
                     Resp::new(204)
                 }
-                "DELETE" => {
+                _ => {
                     o.lock().unwrap().remove(key);
                     Resp::new(204)
                 }
-                _ => Resp::new(400),
             }
         })
         .await;
 
-        let cfg = S3Config {
-            bucket: "bkt".into(),
-            prefix: "p".into(),
-            region: "us-east-1".into(),
-            creds: CredentialSource::Static(Credentials {
-                access_key: "AKID".into(),
-                secret_key: "sek".into(),
-                session_token: None,
-                expires_at: None,
-            }),
-            endpoint: Some(base),
-            force_path_style: true,
-        };
-        let policy = RetryPolicy {
-            max_attempts: 2,
-            base_delay: Duration::from_millis(1),
-            max_delay: Duration::from_millis(1),
-            jitter: false,
-        };
-        let s = S3Storage::with_retry_policy(cfg, policy).unwrap();
+        let s = mock_client(base, 2, 1);
 
         // single PUT (known small size), get, exists, missing
         s.put("a.zst", reader(b"hello"), Some(5)).await.unwrap();
@@ -1284,6 +1214,11 @@ mod tests {
         let src = s.copy_source("b.zst").unwrap();
         s.copy_within(&src, "d.zst").await.unwrap();
         assert_eq!(read_all(s.get("d.zst").await.unwrap()).await, b"world!!");
+        let gone = s.copy_source("gone.zst").unwrap();
+        assert!(matches!(
+            s.copy_within(&gone, "e.zst").await,
+            Err(StorageError::NotFound(_))
+        ));
 
         s.delete("a.zst").await.unwrap();
         assert!(!s.exists("a.zst").await.unwrap());
@@ -1295,148 +1230,17 @@ mod tests {
             .unwrap();
         assert_eq!(read_all(s.get("big.zst").await.unwrap()).await, big);
 
+        // unknown size, whole parts only: final read finds nothing left
+        let even = payload(5 * PART_SIZE);
+        s.put("even.zst", reader(&even), None).await.unwrap();
+        assert_eq!(read_all(s.get("even.zst").await.unwrap()).await, even);
+
         // transient part failure -> abort_multipart, surfaced error
         let err = s
             .put("boom.zst", reader(&big), Some(big.len() as u64))
             .await;
         assert!(matches!(err, Err(StorageError::Http { status: 503, .. })));
         assert!(uploads.lock().unwrap().is_empty(), "abort must clean up");
-    }
-
-    /// Conditional (create-if-absent) PUT roundtrip against the in-process mock.
-    /// The mock tracks presence and rejects a second write of the same key with
-    /// 412, asserting the two mappings: fresh key → Created, existing key →
-    /// AlreadyExists (never an overwrite). Also checks the `If-None-Match: *`
-    /// header actually reaches the wire.
-    #[tokio::test]
-    async fn s3_put_if_absent_maps_created_and_already_exists() {
-        use crate::storage::test_http::{Req, Resp, reader, serve};
-        use std::collections::BTreeSet;
-        use std::sync::{Arc, Mutex};
-
-        let present: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
-        let saw_header = Arc::new(Mutex::new(false));
-        let (p, sh) = (present.clone(), saw_header.clone());
-        let base = serve(move |req: &Req| {
-            let rest = req.path.trim_start_matches('/');
-            let key = rest
-                .split_once('/')
-                .map(|(_, k)| k)
-                .unwrap_or("")
-                .to_string();
-            match req.method.as_str() {
-                "PUT" => {
-                    if req.headers.get("if-none-match").map(String::as_str) == Some("*") {
-                        *sh.lock().unwrap() = true;
-                    }
-                    let mut set = p.lock().unwrap();
-                    if set.contains(&key) {
-                        // create-if-absent rejected: object already present
-                        Resp::new(412)
-                            .body(b"<Error><Code>PreconditionFailed</Code></Error>".to_vec())
-                    } else {
-                        set.insert(key);
-                        Resp::new(200)
-                    }
-                }
-                _ => Resp::new(400),
-            }
-        })
-        .await;
-
-        let cfg = S3Config {
-            bucket: "bkt".into(),
-            prefix: "p".into(),
-            region: "us-east-1".into(),
-            creds: CredentialSource::Static(Credentials {
-                access_key: "AKID".into(),
-                secret_key: "sek".into(),
-                session_token: None,
-                expires_at: None,
-            }),
-            endpoint: Some(base),
-            force_path_style: true,
-        };
-        let policy = RetryPolicy {
-            max_attempts: 2,
-            base_delay: Duration::from_millis(1),
-            max_delay: Duration::from_millis(1),
-            jitter: false,
-        };
-        let s = S3Storage::with_retry_policy(cfg, policy).unwrap();
-
-        // absent key → written, reported Created
-        assert_eq!(
-            s.put_if_absent("wal_005/x.lz4", reader(b"hello"), Some(5))
-                .await
-                .unwrap(),
-            PutIfAbsentOutcome::Created
-        );
-        assert!(*saw_header.lock().unwrap(), "If-None-Match: * must be sent");
-        // same key again → server 412, reported AlreadyExists (no overwrite)
-        assert_eq!(
-            s.put_if_absent("wal_005/x.lz4", reader(b"world"), Some(5))
-                .await
-                .unwrap(),
-            PutIfAbsentOutcome::AlreadyExists
-        );
-    }
-
-    #[tokio::test]
-    async fn s3_put_if_absent_retries_transient_then_created() {
-        use crate::storage::test_http::{Req, Resp, reader, serve};
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicU32, Ordering};
-
-        // First PUT → transient 503; the retry (in s3's put_if_absent: buffer-once
-        // + with_retry over put_if_absent_once) → 200 Created.
-        let attempts = Arc::new(AtomicU32::new(0));
-        let a = attempts.clone();
-        let base = serve(move |req: &Req| {
-            if req.method == "PUT" {
-                if a.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Resp::new(503).body(b"<Error><Code>SlowDown</Code></Error>".to_vec())
-                } else {
-                    Resp::new(200)
-                }
-            } else {
-                Resp::new(400)
-            }
-        })
-        .await;
-
-        let cfg = S3Config {
-            bucket: "bkt".into(),
-            prefix: "p".into(),
-            region: "us-east-1".into(),
-            creds: CredentialSource::Static(Credentials {
-                access_key: "AKID".into(),
-                secret_key: "sek".into(),
-                session_token: None,
-                expires_at: None,
-            }),
-            endpoint: Some(base),
-            force_path_style: true,
-        };
-        let policy = RetryPolicy {
-            max_attempts: 3,
-            base_delay: Duration::from_millis(1),
-            max_delay: Duration::from_millis(1),
-            jitter: false,
-        };
-        let s = S3Storage::with_retry_policy(cfg, policy).unwrap();
-
-        assert_eq!(
-            s.put_if_absent("wal_005/x.lz4", reader(b"hello"), Some(5))
-                .await
-                .unwrap(),
-            PutIfAbsentOutcome::Created
-        );
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            2,
-            "one transient retry then success"
-        );
     }
 
     #[tokio::test]
@@ -1455,26 +1259,7 @@ mod tests {
         })
         .await;
 
-        let cfg = S3Config {
-            bucket: "bkt".into(),
-            prefix: "p".into(),
-            region: "us-east-1".into(),
-            creds: CredentialSource::Static(Credentials {
-                access_key: "AKID".into(),
-                secret_key: "sek".into(),
-                session_token: None,
-                expires_at: None,
-            }),
-            endpoint: Some(base),
-            force_path_style: true,
-        };
-        let policy = RetryPolicy {
-            max_attempts: 3,
-            base_delay: Duration::from_millis(1),
-            max_delay: Duration::from_millis(1),
-            jitter: false,
-        };
-        let s = S3Storage::with_retry_policy(cfg, policy).unwrap();
+        let s = mock_client(base, 3, 1);
 
         assert!(s.exists("here").await.unwrap());
         assert!(!s.exists("flaky").await.unwrap());
@@ -1516,26 +1301,7 @@ mod tests {
         })
         .await;
 
-        let cfg = S3Config {
-            bucket: "bkt".into(),
-            prefix: "p".into(),
-            region: "us-east-1".into(),
-            creds: CredentialSource::Static(Credentials {
-                access_key: "AKID".into(),
-                secret_key: "sek".into(),
-                session_token: None,
-                expires_at: None,
-            }),
-            endpoint: Some(base),
-            force_path_style: true,
-        };
-        let policy = RetryPolicy {
-            max_attempts: 3,
-            base_delay: Duration::from_millis(1),
-            max_delay: Duration::from_millis(1),
-            jitter: false,
-        };
-        let s = S3Storage::with_retry_policy(cfg, policy).unwrap();
+        let s = mock_client(base, 3, 1);
 
         let mut buf = Vec::new();
         s.get("a")
@@ -1594,36 +1360,14 @@ mod tests {
                 *cx.lock().unwrap() = Some(String::from_utf8_lossy(&req.body).into_owned());
                 Resp::new(200).body(b"<CompleteMultipartUploadResult/>".to_vec())
             }
-            "GET" => {
+            _ => {
                 let buf: Vec<u8> = p.lock().unwrap().values().flatten().copied().collect();
                 Resp::new(200).body(buf)
             }
-            _ => Resp::new(400),
         })
         .await;
 
-        let cfg = S3Config {
-            bucket: "bkt".into(),
-            prefix: "p".into(),
-            region: "us-east-1".into(),
-            creds: CredentialSource::Static(Credentials {
-                access_key: "AKID".into(),
-                secret_key: "sek".into(),
-                session_token: None,
-                expires_at: None,
-            }),
-            endpoint: Some(base),
-            force_path_style: true,
-        };
-        // base_delay long enough that part 1's retry completes well after the
-        // sub-ms loopback PUTs of parts 2..5
-        let policy = RetryPolicy {
-            max_attempts: 3,
-            base_delay: Duration::from_millis(80),
-            max_delay: Duration::from_millis(80),
-            jitter: false,
-        };
-        let s = S3Storage::with_retry_policy(cfg, policy).unwrap();
+        let s = mock_client(base, 3, 80);
 
         let big = payload(33 * 1024 * 1024); // 5 parts: 8,8,8,8,1 MiB
         s.put("big.zst", reader(&big), Some(big.len() as u64))
@@ -1656,5 +1400,92 @@ mod tests {
         }
         // bytes survive the out-of-order pipeline
         assert_eq!(read_all(s.get("big.zst").await.unwrap()).await, big);
+    }
+
+    /// Malformed or refused responses surface as errors, never as data
+    #[tokio::test]
+    async fn s3_error_arms_through_mock() {
+        use crate::storage::test_http::{Req, Resp, reader, serve};
+
+        let base = serve(|req: &Req| {
+            let target = req.query("prefix").unwrap_or(&req.path);
+            match target.rsplit('/').next().unwrap() {
+                "noid" if req.has_query("uploads") => Resp::new(200).body(b"<Init/>".to_vec()),
+                "noetag" if req.has_query("uploads") => {
+                    Resp::new(200).body(b"<Init><UploadId>u</UploadId></Init>".to_vec())
+                }
+                "badentity" => Resp::new(200).body(
+                    b"<ListBucketResult><Contents><Key>&bogus;</Key></Contents></ListBucketResult>"
+                        .to_vec(),
+                ),
+                "mismatch" => Resp::new(200).body(b"<ListBucketResult></Other>".to_vec()),
+                "readerr" if req.has_query("uploads") => {
+                    Resp::new(200).body(b"<Init><UploadId>u</UploadId></Init>".to_vec())
+                }
+                // part PUT without ETag, abort DELETE, and refused list/delete
+                "noetag" | "readerr" => Resp::new(200),
+                _ => Resp::new(403),
+            }
+        })
+        .await;
+        let s = mock_client(base, 1, 1);
+        let big = Some(MULTIPART_THRESHOLD + 1);
+
+        let e = s.put("noid", reader(b"x"), big).await.unwrap_err();
+        assert!(e.to_string().contains("missing UploadId"), "{e}");
+        let e = s.put("noetag", reader(b"x"), big).await.unwrap_err();
+        assert!(e.to_string().contains("missing ETag"), "{e}");
+        let failing: AsyncReader =
+            Box::pin(tokio_util::io::StreamReader::new(futures::stream::iter([
+                Err::<Bytes, _>(std::io::Error::other("disk gone")),
+            ])));
+        let e = s.put("readerr", failing, big).await.unwrap_err();
+        assert!(matches!(e, StorageError::Io(_)), "{e}");
+        for prefix in ["denied", "badentity", "mismatch"] {
+            let mut st = s.list(prefix).await.unwrap();
+            assert!(st.next().await.unwrap().is_err(), "{prefix}");
+        }
+        let e = s.delete("denied").await.unwrap_err();
+        assert!(matches!(e, StorageError::Http { status: 403, .. }), "{e}");
+    }
+
+    #[tokio::test]
+    async fn s3_get_surfaces_truncated_body() {
+        let base = crate::storage::test_http::serve_raw(
+            b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\nabc",
+        )
+        .await;
+        let mut r = mock_client(base, 1, 1).get("k").await.unwrap();
+        assert!(r.read_to_end(&mut Vec::new()).await.is_err());
+    }
+
+    #[test]
+    fn custom_endpoint_base_url_is_path_style() {
+        let cfg = S3Config {
+            endpoint: Some("http://ceph:7480/".into()),
+            ..test_cfg()
+        };
+        assert_eq!(build_base_url(&cfg), "http://ceph:7480/bkt");
+    }
+
+    #[test]
+    fn list_resolves_references_in_keys() {
+        let xml = "<ListBucketResult><Contents><Key>p/a&amp;b&#x26;c</Key></Contents>\
+                   </ListBucketResult>";
+        let (out, _) = parse_list_v2(xml, "p").unwrap();
+        assert_eq!(out[0].key, "a&b&c");
+        let bad_char =
+            "<ListBucketResult><Contents><Key>&#xZZ;</Key></Contents></ListBucketResult>";
+        assert!(parse_list_v2(bad_char, "").is_err());
+    }
+
+    #[test]
+    fn list_keys_outside_prefix_or_without_prefix_pass_through() {
+        let xml = "<ListBucketResult><NextContinuationToken> </NextContinuationToken>\
+                   <Contents><Key>q/a</Key></Contents></ListBucketResult>";
+        let (out, next) = parse_list_v2(xml, "p").unwrap();
+        assert_eq!((out[0].key.as_str(), next), ("q/a", None));
+        let (out, _) = parse_list_v2(xml, "").unwrap();
+        assert_eq!(out[0].key, "q/a");
     }
 }

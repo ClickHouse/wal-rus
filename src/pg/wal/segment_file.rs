@@ -142,10 +142,9 @@ mod tests {
         // outermost. After peeling the outer `.zst`, `name.partial` reaches
         // SegmentName::parse which rejects "partial" as non-hex
         let err = classify_segment_path(&p("/x/00000001000000000000001A.partial.zst")).unwrap_err();
-        match err {
-            ClassifyError::Segment(_) => {}
-            other => panic!("unexpected: {other:?}"),
-        }
+        assert!(matches!(err, ClassifyError::Segment(_)), "{err:?}");
+        let err = classify_segment_path(&p("/")).unwrap_err();
+        assert!(matches!(err, ClassifyError::NoFileName(_)), "{err:?}");
     }
 
     #[test]

@@ -287,13 +287,11 @@ impl<'a, R: AsyncRead + Unpin + Send> Body<'a, R> {
         if let BodyState::Reading(fut) = &mut self.state {
             let (payload, read, more) = fut.await;
             self.state = BodyState::Done;
+            let more = more?;
+            self.state = BodyState::Idle(payload);
             self.buf = read;
-            self.pos = 0;
-            if more? {
-                self.state = BodyState::Idle(payload);
-            } else {
-                self.buf.clear();
-            }
+            // exhausted payload leaves `read` stale
+            self.pos = if more { 0 } else { self.buf.len() };
         }
         if self.pos < self.buf.len() {
             buf.clear();
@@ -506,5 +504,84 @@ mod tests {
         assert_eq!(lens[..2], [CHUNK_BYTES - 10, 1024]);
         assert_eq!(lens.last(), Some(&(3000 % 1024)));
         assert!(!b.next_chunk(&mut buf, 1024).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn link_and_special_kinds() {
+        let mut hard = Entry::new("b", Kind::HardLink, 0, 0o600, 0);
+        hard.link = "a".into();
+        let mut w = Writer::new(Vec::new());
+        w.append(&hard, &b""[..]).await.unwrap();
+        let other = Entry::new("fifo", Kind::Other, 0, 0o600, 0);
+        let err = w.append(&other, &b""[..]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let mut tar_bytes = w.finish().await.unwrap();
+        tar_bytes.truncate(tar_bytes.len() - end_marker_bytes().len());
+        let mut h = tar::Header::new_gnu();
+        h.set_path("fifo").unwrap();
+        h.set_entry_type(tar::EntryType::Fifo);
+        h.set_size(0);
+        h.set_cksum();
+        tar_bytes.extend_from_slice(h.as_bytes());
+        tar_bytes.extend_from_slice(end_marker_bytes());
+
+        let mut r = Reader::new(tar_bytes.as_slice());
+        let (e, _) = r.next().await.unwrap().unwrap();
+        assert_eq!((e.kind, e.link.as_str()), (Kind::HardLink, "a"));
+        let (e, _) = r.next().await.unwrap().unwrap();
+        assert_eq!(e.kind, Kind::Other);
+    }
+
+    /// Reader returning Pending before every read, waking itself
+    struct Stutter<'a> {
+        data: &'a [u8],
+        ready: bool,
+    }
+
+    impl AsyncRead for Stutter<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            out: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.ready = !self.ready;
+            if !self.ready {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let n = self.data.len().min(out.remaining());
+            out.put_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// `next_chunk` resumes a refill `poll_fill_buf` left pending
+    #[tokio::test]
+    async fn next_chunk_resumes_pending_fill() {
+        use tokio::io::AsyncBufReadExt as _;
+
+        let body: Vec<u8> = (0..CHUNK_BYTES * 2).map(|i| i as u8).collect();
+        let e = Entry::new("f", Kind::Regular, body.len() as u64, 0o600, 0);
+        let tar_bytes = build(&[(e, &body)]).await;
+        let mut r = Reader::new(Stutter {
+            data: &tar_bytes,
+            ready: false,
+        });
+        let (_, mut b) = r.next().await.unwrap().unwrap();
+        let pending =
+            std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut b).poll_fill_buf(cx).is_pending()))
+                .await;
+        assert!(pending);
+        let mut buf = Vec::new();
+        let mut got = Vec::new();
+        while b.next_chunk(&mut buf, CHUNK_BYTES).await.unwrap() {
+            got.extend_from_slice(&buf);
+        }
+        assert_eq!(got, body);
+        assert!(
+            b.fill_buf().await.unwrap().is_empty(),
+            "done body stays empty"
+        );
     }
 }

@@ -4,11 +4,10 @@ PostgreSQL WAL (XLOG) record parser extracted from
 
 Requires WAL from PostgreSQL 15 or newer.
 
-`no_std` + `alloc`. The default `std` feature adds the `std::io` adapters:
-`WalParser::save` / `load`, `extract_locations_from_wal_file`, and the delta
-location list readers/writers. The slice-based parsers and
-`walk_segment_locations` need only `alloc`.
+Use slice-based parsers and `walk_segment_locations` in `no_std` builds with
+`alloc`. Enable `std` (on by default) for `WalParser::save`, `WalParser::load`,
+`extract_locations_from_wal_file`, and writing delta location lists.
 
 ```toml
-pg-walparser = { version = "0.2", default-features = false }
+pg-walparser = { version = "0.3", default-features = false }
 ```
