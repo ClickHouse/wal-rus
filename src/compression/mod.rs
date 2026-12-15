@@ -50,6 +50,15 @@ pub enum Method {
 }
 
 impl Method {
+    pub const ALL: [Method; 6] = [
+        Method::Zstd,
+        Method::Brotli,
+        Method::Lz4,
+        Method::Lzma,
+        Method::Gz,
+        Method::None,
+    ];
+
     pub fn from_name(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "" | "none" => Some(Method::None),
@@ -386,16 +395,7 @@ mod tests {
     )))]
     #[tokio::test]
     async fn unavailable_codec_errors_on_read() {
-        let m = [
-            Method::Zstd,
-            Method::Lz4,
-            Method::Brotli,
-            Method::Lzma,
-            Method::Gz,
-        ]
-        .into_iter()
-        .find(|m| !m.is_available())
-        .unwrap();
+        let m = Method::ALL.into_iter().find(|m| !m.is_available()).unwrap();
         for mut r in [encode(m, reader(b"x"), 3), decode(m, reader(b"x"))] {
             let err = r.read_to_end(&mut Vec::new()).await.unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);

@@ -27,6 +27,8 @@ pub struct BaseBackupOpts {
     /// Include WAL segments covering `[start_lsn, end_lsn]` inside the
     /// data-dir archive so a standby can reach consistency without fetching WAL
     pub wal: bool,
+    /// Skip server-side wait for WAL archiving at backup end
+    pub no_wait: bool,
 }
 
 /// PG `BASE_BACKUP ... MAX_RATE` accepts kB/s within these bounds
@@ -244,6 +246,9 @@ fn build_base_backup_sql(opts: &BaseBackupOpts) -> String {
     }
     if let Some(rate) = opts.max_rate_kib {
         parts.push(format!("MAX_RATE {rate}"));
+    }
+    if opts.no_wait {
+        parts.push("WAIT false".into());
     }
     format!("BASE_BACKUP ({})", parts.join(", "))
 }
@@ -557,6 +562,7 @@ mod tests {
             no_verify_checksums: false,
             max_rate_kib: None,
             wal: false,
+            no_wait: false,
         };
         let s = build_base_backup_sql(&opts);
         assert!(s.starts_with("BASE_BACKUP ("));
@@ -565,6 +571,12 @@ mod tests {
         assert!(s.contains("WAL false"));
         assert!(s.contains("MANIFEST 'no'"));
         assert!(!s.contains("VERIFY_CHECKSUMS"));
+        assert!(!s.contains("WAIT"));
+        let s = build_base_backup_sql(&BaseBackupOpts {
+            no_wait: true,
+            ..opts
+        });
+        assert!(s.contains("WAIT false"));
     }
 
     /// `WAL true` flips the option from default-false to inlining
@@ -577,6 +589,7 @@ mod tests {
             no_verify_checksums: false,
             max_rate_kib: None,
             wal: true,
+            no_wait: false,
         };
         let s = build_base_backup_sql(&opts);
         assert!(s.contains("WAL true"));
@@ -746,6 +759,7 @@ mod tests {
             no_verify_checksums: false,
             max_rate_kib: None,
             wal: false,
+            no_wait: false,
         };
         let pump = tokio::spawn(run_base_backup(conn, opts, tx));
 

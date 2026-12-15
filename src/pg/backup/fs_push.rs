@@ -382,7 +382,7 @@ pub async fn handle(
     }
 
     // pg_backup_stop: end LSN + non-exclusive backup_label / tablespace_map
-    let (end_lsn, labelfile, spcmapfile) = backup_stop(&mut conn).await?;
+    let (end_lsn, labelfile, spcmapfile) = backup_stop(&mut conn, !args.wait_for_archive).await?;
     tracing::info!(
         target = "backup_push",
         "pg_backup_stop at {}",
@@ -988,11 +988,12 @@ async fn backup_start(conn: &mut ReplicationConn, label: &str, fast: bool) -> Re
 }
 
 /// Returns (end_lsn, backup_label, tablespace_map)
-async fn backup_stop(conn: &mut ReplicationConn) -> Result<(u64, String, String)> {
-    // wait_for_archive=false: walrus ships WAL separately, and waiting can hang
-    // when no archiver is running
-    let sql = "SELECT lsn::text, labelfile, spcmapfile FROM pg_backup_stop(false)";
-    let rows = conn.query_rows(sql).await.context("pg_backup_stop")?;
+async fn backup_stop(
+    conn: &mut ReplicationConn,
+    server_wait: bool,
+) -> Result<(u64, String, String)> {
+    let sql = format!("SELECT lsn::text, labelfile, spcmapfile FROM pg_backup_stop({server_wait})");
+    let rows = conn.query_rows(&sql).await.context("pg_backup_stop")?;
     let row = rows
         .first()
         .ok_or_else(|| anyhow!("pg_backup_stop returned no row"))?;

@@ -87,6 +87,7 @@ async fn backup_push_fetch_against_live_pg() {
         delta_from_wal_summaries: false,
         increment_format: Default::default(),
         full: false,
+        wait_for_archive: false,
     };
     backup::push::handle(&s, store.clone(), args, pg_cfg())
         .await
@@ -204,6 +205,7 @@ async fn backup_with_user_tablespace_against_live_pg() {
         delta_from_wal_summaries: false,
         increment_format: Default::default(),
         full: false,
+        wait_for_archive: false,
     };
     let push_res = backup::push::handle(&s, store.clone(), args, pg_cfg()).await;
     // Some VM clusters have no user tablespace — that case is exercised by
@@ -283,6 +285,7 @@ fn default_push_args() -> backup::push::PushArgs {
         delta_from_wal_summaries: false,
         increment_format: Default::default(),
         full: false,
+        wait_for_archive: false,
     }
 }
 
