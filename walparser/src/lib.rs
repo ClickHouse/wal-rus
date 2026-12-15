@@ -49,10 +49,3 @@ pub use types::{
     XLogPageHeader, XLogRecord, XLogRecordBlock, XLogRecordBlockHeader, XLogRecordBlockImageHeader,
     XLogRecordHeader, XLogRecordPtr,
 };
-
-/// All-zero pages mark the unwritten tail of a WAL segment; both parse.rs
-/// (page header check) and state.rs (continuation-record skip) need it
-pub(crate) fn all_zero(buf: &[u8]) -> bool {
-    let (chunks, rest) = buf.as_chunks::<64>();
-    chunks.iter().all(|c| c.iter().fold(0, |a, &b| a | b) == 0) && rest.iter().all(|&b| b == 0)
-}

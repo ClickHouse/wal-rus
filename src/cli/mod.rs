@@ -9,6 +9,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::config::{Settings, Vars};
+use crate::daemon::client::DaemonOp;
 use crate::pg::backup;
 #[cfg(feature = "replication")]
 use crate::pg::replication::conn::PgConfig;
@@ -413,13 +414,6 @@ pub enum DeleteCli {
     /// Find oldest non-permanent backup; delete everything older.
     /// `ARCHIVES` / `BACKUPS` narrows the scope
     Garbage { args: Vec<String> },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum DaemonOp {
-    Check,
-    WalPush { wal_filepath: PathBuf },
-    WalFetch { name: String, dst: PathBuf },
 }
 
 #[derive(Subcommand, Debug)]

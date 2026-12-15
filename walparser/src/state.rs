@@ -17,9 +17,8 @@ use std::io::{self, Read, Write};
 
 use thiserror::Error;
 
-use super::all_zero;
 use super::parse::{
-    AlignedReader, ExtractError, ParseError, for_each_block_location_in_record,
+    AlignedReader, ExtractError, ParseError, all_zero, for_each_block_location_in_record,
     parse_record_from_bytes, read_xlog_page_header, read_xlog_record_header,
     try_read_xlog_record_data,
 };

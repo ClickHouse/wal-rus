@@ -42,9 +42,15 @@ jobs:
   # and every lane's profraw maps to the one object coverage-merge exports.
   cov-build:
     runs-on: ubuntu-24.04
+    outputs:
+      toolchain: ${{ steps.toolchain.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: dtolnay/rust-toolchain@stable
+      # coverage-merge installs this exact version, profraw format follows LLVM
+      - name: Record toolchain
+        id: toolchain
+        run: echo "version=$(rustc --version | cut -d' ' -f2)" >>"$GITHUB_OUTPUT"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
@@ -393,12 +399,17 @@ jobs:
   vm-test-pg17:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    outputs:
+      toolchain: ${{ steps.toolchain.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: dtolnay/rust-toolchain@stable
         with:
           # cargo-llvm-cov needs llvm-profdata + llvm-cov from this component.
           components: llvm-tools-preview
+      - name: Record toolchain
+        id: toolchain
+        run: echo "version=$(rustc --version | cut -d' ' -f2)" >>"$GITHUB_OUTPUT"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
@@ -465,10 +476,19 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.cov-build.outputs.toolchain || 'stable' }}
           # llvm-profdata + llvm-cov for the shell-lane profraw merge/export.
           components: llvm-tools-preview
+      # Toolchains map lines differently, merging two would mix line tables
+      - name: Check toolchains match
+        env:
+          COV_BUILD: ${{ needs.cov-build.outputs.toolchain }}
+          VM_TEST: ${{ needs.vm-test-pg17.outputs.toolchain }}
+        run: |
+          [ "$COV_BUILD" = "$VM_TEST" ] \
+            || echo "::warning::cov-build rustc $COV_BUILD differs from vm-test-pg17 rustc $VM_TEST"
       - name: Fetch vm-test coverage
         continue-on-error: true
         uses: actions/download-artifact@v8

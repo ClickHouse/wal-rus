@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -191,14 +191,6 @@ async fn dispatch(
 fn single_arg(body: &[u8]) -> Result<String> {
     // wal-g sends a single arg as the raw bytes (no length prefix), per getMessage()
     String::from_utf8(body.to_vec()).context("non-utf8 arg")
-}
-
-#[allow(dead_code)]
-async fn _silence_unused() {
-    // keep AsyncReadExt referenced to prevent over-eager dead-code linting
-    let mut e = tokio::io::empty();
-    let mut buf = [0u8; 0];
-    let _ = e.read(&mut buf).await;
 }
 
 #[cfg(test)]

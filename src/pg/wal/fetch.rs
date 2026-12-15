@@ -4,34 +4,20 @@
 //! buckets written by mixed-config wal-g/walrus invocations
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::fs;
 use tokio::io::AsyncReadExt;
 
-use crate::compression::{self, AsyncReader};
+use crate::compression;
 use crate::config::Settings;
-use crate::pg;
-use crate::storage::{DynStorage, StorageError};
+use crate::storage::DynStorage;
 
+pub use super::download::{ArchiveNotFound, read_segment};
+use super::download::{
+    PREFETCH_MAX_STALLS, PREFETCH_POLL_INTERVAL, open_object, stream_object_into,
+};
 use super::segment::is_history_filename;
-
-/// Poll cadence while waiting on an in-flight prefetch (`running/<seg>`); wal-g
-/// HandleWALFetch uses 2 ms
-const PREFETCH_POLL_INTERVAL: Duration = Duration::from_millis(2);
-/// Abandon the wait after this many polls without the running file growing or
-/// its mtime advancing (~200 ms), presuming a dead/too-slow prefetcher (wal-g
-/// maxSizeStallTerations)
-const PREFETCH_MAX_STALLS: u32 = 100;
-/// Batch downloads into fewer blocking-pool writes
-const WRITE_BUF_CAPACITY: usize = 256 << 10;
-/// Write partial chunk, or bump mtime when no bytes arrived, after this long so
-/// slow download keeps its running file live, half of window after which
-/// waiting wal-fetch presumes it stalled
-const WRITE_PROGRESS_INTERVAL: Duration = Duration::from_millis(
-    PREFETCH_POLL_INTERVAL.as_millis() as u64 * PREFETCH_MAX_STALLS as u64 / 2,
-);
 
 /// Whether & how to prefetch subsequent segments once the requested one is
 /// served, mirroring wal-g's injected WalPrefetcher (Regular / Daemon / Nop)
@@ -46,12 +32,6 @@ pub enum Prefetch {
     /// (daemon path; wal-g DaemonPrefetcher)
     InProcess,
 }
-
-/// WAL segment absent from storage; daemon maps to ArchiveNonExistence ('N')
-/// response, mirroring wal-g's ArchiveNonExistenceError
-#[derive(Debug, thiserror::Error)]
-#[error("WAL {0} not found in storage")]
-pub struct ArchiveNotFound(pub String);
 
 pub async fn handle(
     settings: &Settings,
@@ -153,156 +133,6 @@ fn fork_prefetch(name: &str, pg_wal: &Path, config: Option<&Path>) {
     if let Err(e) = cmd.spawn() {
         tracing::warn!(target = "wal_fetch", "prefetch fork: {e}");
     }
-}
-
-/// Stream an opened object into `out`: network throttle, decrypt, decompress.
-/// Shared by the direct fetch (writes a tmp then renames) and the prefetch
-/// worker (writes `running/<seg>` in place so wal-fetch can observe its growth)
-async fn stream_object_into(
-    settings: &Settings,
-    body: AsyncReader,
-    method: compression::Method,
-    out: &mut fs::File,
-) -> Result<()> {
-    let throttled = settings.throttle_network(body);
-    let decrypted = settings.decrypt(throttled);
-    write_decoded(compression::decode(method, decrypted), out).await
-}
-
-/// Hand owned buffer to blocking pool for write(2), tokio::fs::File would copy
-/// it into its own write-behind buffer. Single buffer, prefetch runs well ahead
-/// of replay so overlapping decode with write gains nothing
-async fn write_decoded(
-    mut decoded: impl tokio::io::AsyncRead + Unpin,
-    out: &mut fs::File,
-) -> Result<()> {
-    let mut file = out.try_clone().await?.into_std().await;
-    let mut buf = vec![0u8; WRITE_BUF_CAPACITY];
-    let mut eof = false;
-    while !eof {
-        let mut len = 0;
-        let deadline = tokio::time::Instant::now() + WRITE_PROGRESS_INTERVAL;
-        while len < buf.len() {
-            // read is cancel safe, timing out drops no data
-            match tokio::time::timeout_at(deadline, decoded.read(&mut buf[len..])).await {
-                Ok(Ok(0)) => {
-                    eof = true;
-                    break;
-                }
-                Ok(Ok(n)) => len += n,
-                Ok(Err(e)) => return Err(e.into()),
-                Err(_) => break,
-            }
-        }
-        if len == 0 {
-            // no bytes this interval, bump mtime so waiting wal-fetch sees liveness
-            file.set_modified(std::time::SystemTime::now())?;
-            continue;
-        }
-        (file, buf) = tokio::task::spawn_blocking(move || {
-            use std::io::Write;
-            file.write_all(&buf[..len]).map(|()| (file, buf))
-        })
-        .await??;
-    }
-    out.sync_all().await?;
-    Ok(())
-}
-
-/// Download `name` straight into `out_path` for the prefetch worker — no tmp
-/// indirection, so the partial is visible at `running/<seg>` while it downloads
-/// and a concurrent wal-fetch can watch it grow (wal-g prefetchFile). Created
-/// exclusively after GET so an empty file never waits on candidate probes and
-/// trips wal-fetch stall detection. `Ok(false)` means another prefetcher owns
-/// it, so leave it untouched (wal-g O_EXCL parity). Prefetch never targets
-/// history files, so the configured compression is always the preferred
-/// extension
-pub(super) async fn download_to_running(
-    settings: &Settings,
-    storage: &DynStorage,
-    name: &str,
-    out_path: &Path,
-) -> Result<bool> {
-    let (_, method, body) = open_object(storage.as_ref(), name, settings.compression).await?;
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent).await?;
-    }
-    let mut out = match fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(out_path)
-        .await
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(e) => return Err(e).with_context(|| format!("create {}", out_path.display())),
-    };
-    if let Err(e) = stream_object_into(settings, body, method, &mut out).await {
-        let _ = fs::remove_file(out_path).await;
-        return Err(e);
-    }
-    Ok(true)
-}
-
-/// Keys to try for `name`, configured compression first
-fn candidate_keys(
-    name: &str,
-    preferred: compression::Method,
-) -> impl Iterator<Item = (String, compression::Method)> {
-    let fallbacks = compression::Method::ALL
-        .into_iter()
-        .filter(move |m| *m != preferred && m.is_available());
-    std::iter::once(preferred)
-        .chain(fallbacks)
-        .map(move |method| {
-            let ext = method.extension();
-            let key = if ext.is_empty() {
-                format!("{}/{}", pg::WAL_FOLDER, name)
-            } else {
-                format!("{}/{}.{}", pg::WAL_FOLDER, name, ext)
-            };
-            (key, method)
-        })
-}
-
-/// Read one archived WAL object whole, over the same throttle, decrypt and
-/// decompress chain [`handle`] uses, without staging it on disk
-pub async fn read_segment(
-    settings: &Settings,
-    storage: &DynStorage,
-    name: &str,
-) -> Result<Vec<u8>> {
-    let preferred = if is_history_filename(name) {
-        compression::Method::None
-    } else {
-        settings.compression
-    };
-    let (key, method, body) = open_object(storage.as_ref(), name, preferred).await?;
-    let mut decoded =
-        compression::decode(method, settings.decrypt(settings.throttle_network(body)));
-    let mut bytes = Vec::new();
-    decoded
-        .read_to_end(&mut bytes)
-        .await
-        .with_context(|| format!("read {key}"))?;
-    Ok(bytes)
-}
-
-/// GET each candidate key directly rather than probing existence first, so a
-/// hit on configured compression costs one request
-async fn open_object(
-    storage: &dyn crate::storage::Storage,
-    name: &str,
-    preferred: compression::Method,
-) -> Result<(String, compression::Method, AsyncReader)> {
-    for (key, method) in candidate_keys(name, preferred) {
-        match storage.get(&key).await {
-            Ok(body) => return Ok((key, method, body)),
-            Err(StorageError::NotFound(_)) => continue,
-            Err(e) => return Err(anyhow::Error::new(e).context(format!("get {key}"))),
-        }
-    }
-    Err(ArchiveNotFound(name.to_string()).into())
 }
 
 /// wal-g `checkWALFileMagic`: the first four bytes of a WAL segment, read as a
@@ -431,33 +261,6 @@ mod tests {
 
     // First 4 bytes LE: 0xD10D (PG14 page magic) clears the >= 0xD061 floor
     const VALID_MAGIC: [u8; 4] = [0x0D, 0xD1, 0x00, 0x00];
-
-    #[tokio::test]
-    async fn write_decoded_spans_chunks() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("out");
-        let data: Vec<u8> = (0..2 * WRITE_BUF_CAPACITY + 7).map(|i| i as u8).collect();
-        let mut out = fs::File::create(&path).await.unwrap();
-        write_decoded(&data[..], &mut out).await.unwrap();
-        assert_eq!(fs::read(&path).await.unwrap(), data);
-    }
-
-    #[tokio::test]
-    async fn slow_stream_grows_file_before_chunk_fills() {
-        use tokio::io::AsyncWriteExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("running");
-        let mut out = fs::File::create(&path).await.unwrap();
-        let (mut tx, rx) = tokio::io::duplex(64 << 10);
-        let writer = tokio::spawn(async move { write_decoded(rx, &mut out).await });
-        tx.write_all(&[1; 4096]).await.unwrap();
-        tokio::time::sleep(WRITE_PROGRESS_INTERVAL * 3).await;
-        assert_eq!(fs::metadata(&path).await.unwrap().len(), 4096);
-        tx.write_all(&[2; 100]).await.unwrap();
-        drop(tx);
-        writer.await.unwrap().unwrap();
-        assert_eq!(fs::metadata(&path).await.unwrap().len(), 4196);
-    }
 
     #[tokio::test]
     async fn magic_check_accepts_and_rejects() {

@@ -32,7 +32,7 @@ use crate::pg::backup::delta;
 #[cfg(target_os = "linux")]
 use crate::pg::backup::direct_read::DirectReader;
 use crate::pg::backup::increment::Format as IncrementFormat;
-use crate::pg::backup::push::{self, Finalize, PushArgs};
+use crate::pg::backup::push_common::{self, Finalize, PushArgs};
 use crate::pg::backup::tar_streamer::{
     DeltaClass, DeltaContext, IncrementBodyReader, PG_PAGE_HEADER_SIZE, PartWriter, ZERO_PAGE,
     classify_for_delta, increment_class_for_blocks, page_changed_since,
@@ -289,7 +289,7 @@ pub async fn handle(
     // delta map built: a failed build falls back to a full, so name must not
     // claim `_D_` when sentinel reports FULL
     let backup_name =
-        push::resolve_backup_name(&base_name, parent.as_ref(), delta_context.is_some());
+        push_common::resolve_backup_name(&base_name, parent.as_ref(), delta_context.is_some());
 
     let tar_size = if args.tar_size_threshold == 0 {
         crate::pg::backup::tar_streamer::DEFAULT_TAR_SIZE_THRESHOLD
@@ -433,7 +433,7 @@ pub async fn handle(
         Some(spec)
     };
 
-    push::finalize_backup(Finalize {
+    push_common::finalize_backup(Finalize {
         settings,
         storage: &storage,
         backup_name,
@@ -807,7 +807,7 @@ async fn upload_part(
         compression::encode_buffered(settings.compression, reader, settings.compression_level);
     let encrypted = settings.encrypt(compressed);
     let counter = Arc::new(AtomicU64::new(0));
-    let counting = push::wrap_counted_reader(encrypted, counter.clone());
+    let counting = push_common::wrap_counted_reader(encrypted, counter.clone());
     let throttled = settings.throttle_network(counting);
     storage
         .put(&key, throttled, None)
@@ -827,7 +827,7 @@ async fn upload_bytes(
     let compressed = compression::encode(settings.compression, raw, settings.compression_level);
     let encrypted = settings.encrypt(compressed);
     let counter = Arc::new(AtomicU64::new(0));
-    let counting = push::wrap_counted_reader(encrypted, counter.clone());
+    let counting = push_common::wrap_counted_reader(encrypted, counter.clone());
     let throttled = settings.throttle_network(counting);
     storage
         .put(key, throttled, None)
@@ -1052,7 +1052,7 @@ async fn build_delta_context(
         return None;
     }
     let map = if args.delta_from_wal_summaries {
-        push::build_delta_map_from_summaries(
+        push_common::build_delta_map_from_summaries(
             settings,
             storage,
             Some(pgdata),

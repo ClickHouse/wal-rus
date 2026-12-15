@@ -32,24 +32,13 @@
 //! `WALG_PGP_*` env vars are detected and produce a hard error directing the
 //! user here rather than silently writing plaintext — see [`forbid_pgp`]
 
-use std::sync::Arc;
-
 use anyhow::{Result, bail};
 
-use crate::compression::AsyncReader;
+mod crypter;
+pub use crypter::{Crypter, DynCrypter};
 
 #[cfg(feature = "libsodium")]
 pub mod libsodium;
-
-pub trait Crypter: Send + Sync + std::fmt::Debug {
-    fn name(&self) -> &'static str;
-    /// Wrap a plaintext reader; bytes read from the returned reader are ciphertext
-    fn encrypt_reader(&self, plain: AsyncReader) -> AsyncReader;
-    /// Wrap a ciphertext reader; bytes read from the returned reader are plaintext
-    fn decrypt_reader(&self, cipher: AsyncReader) -> AsyncReader;
-}
-
-pub type DynCrypter = Arc<dyn Crypter>;
 
 /// Build a crypter from config. Returns Ok(None) when no crypto vars are set
 pub fn resolve(vars: &crate::config::Vars) -> Result<Option<DynCrypter>> {

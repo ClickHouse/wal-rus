@@ -1,3 +1,4 @@
+mod download;
 pub mod fetch;
 pub mod prefetch;
 pub mod push;
