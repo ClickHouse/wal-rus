@@ -11,6 +11,7 @@
 //! Local PGDATA is optional; absent it, the sentinel records the PG-reported
 //! `data_directory` and we never touch the local filesystem
 
+use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -20,6 +21,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::{Bytes, BytesMut};
+use futures::TryStreamExt;
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::mpsc;
 
@@ -41,8 +43,7 @@ use crate::pg::replication::base_backup::{
     run_base_backup,
 };
 use crate::pg::replication::conn::ReplicationConn;
-use crate::pg::wal::fetch::find_object;
-use crate::pg::wal::segment::{SegmentName, wal_segment_size};
+use crate::pg::wal::segment::{SEGMENT_NAME_LEN, SegmentName, wal_segment_size};
 use crate::storage::DynStorage;
 use crate::time::Timestamp;
 
@@ -563,14 +564,7 @@ pub(crate) async fn finalize_backup(f: Finalize<'_>) -> Result<()> {
     }
 
     if args.wait_for_archive {
-        wait_for_wal_archive(
-            storage,
-            settings.compression,
-            &backup_name,
-            start_lsn,
-            end_lsn,
-        )
-        .await?;
+        wait_for_wal_archive(storage, &backup_name, start_lsn, end_lsn).await?;
     }
 
     // Emit files_metadata.json sidecar
@@ -649,11 +643,10 @@ pub(crate) async fn finalize_backup(f: Finalize<'_>) -> Result<()> {
 /// Upper bound on `--wait-for-archive` poll backoff, wal-g's fixed poll interval
 const ARCHIVE_WAIT_MAX_POLL: Duration = Duration::from_secs(60);
 
-/// Block until every WAL segment in `[start_lsn, end_lsn)` exists in storage,
-/// under any compression. Each lookup tries previous segment's extension first
+/// Block until every WAL segment in `[start_lsn, end_lsn)` exists in storage
+/// under a readable compression
 pub(crate) async fn wait_for_wal_archive(
     storage: &DynStorage,
-    mut preferred: compression::Method,
     backup_name: &str,
     start_lsn: u64,
     end_lsn: u64,
@@ -671,17 +664,22 @@ pub(crate) async fn wait_for_wal_archive(
     );
     let mut poll = Duration::from_secs(1);
     while seg <= last {
-        let name = seg.format();
-        let found = find_object(storage.as_ref(), &name, preferred)
-            .await
-            .with_context(|| format!("stat archived WAL segment {name}"))?;
-        if let Some((_, method)) = found {
-            preferred = method;
+        let archived = archived_segments(storage.as_ref(), seg, last).await?;
+        let before = seg;
+        while seg <= last && archived.contains(&seg) {
             seg = seg.next(seg_size);
-            poll = Duration::from_secs(1);
-            continue;
         }
-        tracing::debug!(target = "backup_push", "waiting for WAL segment {name}");
+        if seg > last {
+            break;
+        }
+        if seg != before {
+            poll = Duration::from_secs(1);
+        }
+        tracing::debug!(
+            target = "backup_push",
+            "waiting for WAL segment {}",
+            seg.format()
+        );
         tokio::time::sleep(poll).await;
         poll = (poll * 2).min(ARCHIVE_WAIT_MAX_POLL);
     }
@@ -690,6 +688,73 @@ pub(crate) async fn wait_for_wal_archive(
         "all WAL segments required for backup are archived"
     );
     Ok(())
+}
+
+/// Segments in `[from, to]` stored under a readable compression. One listing
+/// per log id keeps each prefix within that log id's segments
+async fn archived_segments(
+    storage: &dyn crate::storage::Storage,
+    from: SegmentName,
+    to: SegmentName,
+) -> Result<HashSet<SegmentName>> {
+    let folder = format!("{}/", crate::pg::WAL_FOLDER);
+    let mut found = HashSet::new();
+    for log_id in from.log_id..=to.log_id {
+        let name = |seg_no| {
+            SegmentName {
+                timeline: from.timeline,
+                log_id,
+                seg_no,
+            }
+            .format()
+        };
+        let lo = name(if log_id == from.log_id {
+            from.seg_no
+        } else {
+            0
+        });
+        let hi = name(if log_id == to.log_id {
+            to.seg_no
+        } else {
+            u32::MAX
+        });
+        let common = lo
+            .bytes()
+            .zip(hi.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let prefix = format!("{folder}{}", &lo[..common]);
+        let mut objects = storage
+            .list(&prefix)
+            .await
+            .with_context(|| format!("list {prefix}"))?;
+        while let Some(meta) = objects
+            .try_next()
+            .await
+            .with_context(|| format!("list {prefix}"))?
+        {
+            let Some(file) = meta.key.strip_prefix(&folder) else {
+                continue;
+            };
+            let Some((name, suffix)) = file.split_at_checked(SEGMENT_NAME_LEN) else {
+                continue;
+            };
+            let ext = match suffix.strip_prefix('.') {
+                Some(ext) if !ext.is_empty() => ext,
+                None if suffix.is_empty() => "",
+                _ => continue,
+            };
+            let readable = compression::Method::from_extension(ext)
+                .is_some_and(|m| m.is_available() && m.extension() == ext);
+            match SegmentName::parse(name) {
+                Ok(seg) if readable && (from..=to).contains(&seg) => {
+                    found.insert(seg);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(found)
 }
 
 async fn fetch_setting(conn: &mut ReplicationConn, name: &str) -> Result<String> {
@@ -1106,13 +1171,14 @@ mod tests {
                 let start = lsn_for_seg(10) + 1;
                 tokio::time::timeout(
                     Duration::from_millis(100),
-                    wait_for_wal_archive(&storage, compression::Method::Zstd, &name, start, end),
+                    wait_for_wal_archive(&storage, &name, start, end),
                 )
                 .await
             }
         };
         // end exactly at segment 12 boundary needs no record from segment 12
         wait(lsn_for_seg(12)).await.unwrap().unwrap();
+        put_bytes(&storage, &wal(12, ".partial"), Vec::new()).await;
         assert!(wait(lsn_for_seg(12) + 1).await.is_err());
         put_bytes(&storage, &wal(12, ""), Vec::new()).await;
         wait(lsn_for_seg(12) + 1).await.unwrap().unwrap();

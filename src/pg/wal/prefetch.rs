@@ -127,16 +127,12 @@ async fn fetch_one(
     // and rate limits via the shared helper) so a concurrent wal-fetch can watch
     // it grow and reuse it rather than re-downloading. Promote by rename on
     // completion. Ok(false): another prefetcher already owns running/<seg>
-    match super::fetch::download_to_running(settings, &storage, name, running).await {
-        Ok(true) => fs::rename(running, ready)
+    if super::fetch::download_to_running(settings, &storage, name, running).await? {
+        fs::rename(running, ready)
             .await
-            .with_context(|| format!("rename {} -> {}", running.display(), ready.display())),
-        Ok(false) => Ok(()),
-        Err(e) => {
-            let _ = fs::remove_file(running).await;
-            Err(e)
-        }
+            .with_context(|| format!("rename {} -> {}", running.display(), ready.display()))?;
     }
+    Ok(())
 }
 
 /// Remove staged segments older than `current` (already replayed) from both the
