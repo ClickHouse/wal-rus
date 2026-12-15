@@ -71,8 +71,8 @@ pub async fn handle(
         .await
         .with_context(|| format!("create {}", run.display()))?;
 
-    // wal-g CleanupPrefetchDirectories: drop already-replayed segments (< seed)
-    cleanup_stale(&pre, &run, seed_seg).await;
+    // Match wal-g: try to remove prefetched segments older than `seed`.
+    let _ = cleanup_stale(&pre, &run, seed_seg).await;
 
     let seg_size = wal_segment_size();
     let mut next = seed_seg.next(seg_size);
@@ -82,8 +82,8 @@ pub async fn handle(
         "prefetch",
         |(name, res): (String, Result<()>)| {
             match res {
-                Ok(()) => tracing::info!(target = "wal_prefetch", "prefetched {name}"),
-                Err(e) => tracing::warn!(target = "wal_prefetch", "skip {name}: {e:#}"),
+                Ok(()) => tracing::info!(target: "wal_prefetch", "prefetched {name}"),
+                Err(e) => tracing::warn!(target: "wal_prefetch", "skip {name}: {e:#}"),
             }
             Ok(())
         },
@@ -101,7 +101,7 @@ pub async fn handle(
             || fs::try_exists(&running).await.unwrap_or(false)
             || fs::try_exists(&local_in_pgwal).await.unwrap_or(false)
         {
-            tracing::debug!(target = "wal_prefetch", "{name} already staged, skipping");
+            tracing::debug!(target: "wal_prefetch", "{name} already staged, skipping");
             continue;
         }
         let st = storage.clone();
@@ -129,9 +129,8 @@ async fn fetch_one(
     // it grow and reuse it rather than re-downloading. Promote by rename on
     // completion. Ok(false): another prefetcher already owns running/<seg>
     if download_to_running(settings, &storage, name, running).await? {
-        fs::rename(running, ready)
-            .await
-            .with_context(|| format!("rename {} -> {}", running.display(), ready.display()))?;
+        let promoted = fs::rename(running, ready).await;
+        promoted.context("move completed prefetch into place")?;
     }
     Ok(())
 }
@@ -139,13 +138,10 @@ async fn fetch_one(
 /// Remove staged segments older than `current` (already replayed) from both the
 /// ready dir & `running/`, matching wal-g CleanupPrefetchDirectories. Entries
 /// that don't parse as a segment name (`running/` itself, `.history`) are left
-async fn cleanup_stale(pre: &Path, run: &Path, current: SegmentName) {
+async fn cleanup_stale(pre: &Path, run: &Path, current: SegmentName) -> std::io::Result<()> {
     for dir in [pre, run] {
-        let mut rd = match fs::read_dir(dir).await {
-            Ok(rd) => rd,
-            Err(_) => continue,
-        };
-        while let Ok(Some(entry)) = rd.next_entry().await {
+        let mut rd = fs::read_dir(dir).await?;
+        while let Some(entry) = rd.next_entry().await? {
             let drop_it = entry
                 .file_name()
                 .to_str()
@@ -155,5 +151,56 @@ async fn cleanup_stale(pre: &Path, run: &Path, current: SegmentName) {
                 let _ = fs::remove_file(entry.path()).await;
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pg::backup::test_fixtures::{fs_store, put_bytes, trace_all};
+
+    const SEED: &str = "000000010000000000000001";
+
+    #[tokio::test]
+    async fn zero_count_and_unwritable_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(&dir.path().join("store"));
+        let settings = Settings::default();
+        let file = dir.path().join("file");
+        fs::write(&file, b"").await.unwrap();
+        handle(&settings, s.clone(), SEED, &file, 0).await.unwrap();
+        let e = handle(&settings, s, SEED, &file, 1).await.unwrap_err();
+        assert!(e.to_string().starts_with("create"), "{e}");
+    }
+
+    fn seg(n: u32) -> String {
+        format!("0000000100000000{n:08X}")
+    }
+
+    #[tokio::test]
+    async fn skips_staged_and_leaves_owned_running() {
+        trace_all();
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(&dir.path().join("store"));
+        let pg_wal = dir.path().join("pg_wal");
+        let (pre, run) = (prefetch_dir(&pg_wal, None), running_dir(&pg_wal, None));
+        fs::create_dir_all(&run).await.unwrap();
+        // seg 2 ready, 3 in flight, 4 restored, 5 missing from storage
+        for path in [pre.join(seg(2)), run.join(seg(3)), pg_wal.join(seg(4))] {
+            fs::write(path, b"").await.unwrap();
+        }
+        let settings = Settings::default();
+        handle(&settings, s.clone(), SEED, &pg_wal, 4)
+            .await
+            .unwrap();
+
+        // running already owned by another prefetcher: left as is
+        put_bytes(&s, &format!("wal_005/{}", seg(3)), b"seg".to_vec()).await;
+        let (running, ready) = (run.join(seg(3)), pre.join(seg(3)));
+        fetch_one(&settings, s, &seg(3), &running, &ready)
+            .await
+            .unwrap();
+        assert!(!fs::try_exists(&ready).await.unwrap());
     }
 }

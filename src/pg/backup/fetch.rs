@@ -56,7 +56,7 @@ pub async fn handle_with_args(
 ) -> Result<()> {
     let resolved = resolve_name(&storage, name).await?;
     tracing::info!(
-        target = "backup_fetch",
+        target: "backup_fetch",
         "fetching {resolved} -> {}",
         dst.display()
     );
@@ -93,7 +93,7 @@ pub async fn handle_with_args(
 
     if chain.len() > 1 {
         tracing::info!(
-            target = "backup_fetch",
+            target: "backup_fetch",
             "delta chain depth {}: {}",
             chain.len(),
             chain
@@ -123,7 +123,7 @@ pub async fn handle_with_args(
         // the per-part tasks share one copy instead of cloning the set
         let incremented = Arc::new(fetch_incremented_set(&storage, name).await?);
         tracing::info!(
-            target = "backup_fetch",
+            target: "backup_fetch",
             "found {} tar part(s) for {name} ({} incremented file(s), download_concurrency={download_concurrency})",
             parts.len(),
             incremented.len(),
@@ -273,7 +273,7 @@ async fn restore_tablespace_symlinks(
             .await
             .with_context(|| format!("symlink {} -> {target}", link.display()))?;
         tracing::info!(
-            target = "backup_fetch",
+            target: "backup_fetch",
             "tablespace symlink {} -> {}",
             link.display(),
             target
@@ -283,12 +283,10 @@ async fn restore_tablespace_symlinks(
 }
 
 fn apply_mapping(location: &str, mappings: &[(String, String)]) -> String {
-    for (from, to) in mappings {
-        if location == from {
-            return to.clone();
-        }
-    }
-    location.to_string()
+    mappings
+        .iter()
+        .find(|(from, _)| from == location)
+        .map_or_else(|| location.to_string(), |(_, to)| to.clone())
 }
 
 pub async fn list_tar_parts(storage: &DynStorage, name: &str) -> Result<Vec<String>> {
@@ -331,7 +329,7 @@ async fn unpack_part(
             .await
             .with_context(|| format!("unpack {key}"))?;
     }
-    tracing::info!(target = "backup_fetch", "unpacked {key}");
+    tracing::info!(target: "backup_fetch", "unpacked {key}");
     Ok(())
 }
 
@@ -354,9 +352,7 @@ where
         return Ok(());
     }
     let target = dst.join(&rel);
-    if let Some(parent) = target.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
+    tokio::fs::create_dir_all(target.parent().unwrap_or(dst)).await?;
     if entry.kind == Kind::Directory {
         match tokio::fs::create_dir(&target).await {
             Ok(()) => {}
@@ -571,5 +567,184 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(file_mode, 0o600, "restored file mode");
+    }
+
+    use crate::pg::backup::test_fixtures::{Op, fault_store, fs_store, put_bytes, put_sentinel};
+    use crate::pg::backup::{BackupSentinelDto, TablespaceLocation};
+
+    fn tar_with(entries: &[(&str, tar::EntryType, &str, &[u8])]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for (path, kind, link, data) in entries {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(*kind);
+            h.set_size(data.len() as u64);
+            h.set_mode(0o700);
+            if !link.is_empty() {
+                h.set_link_name(link).unwrap();
+            }
+            b.append_data(&mut h, path, *data).unwrap();
+        }
+        b.into_inner().unwrap()
+    }
+
+    async fn unpack(s: &DynStorage, tar: Vec<u8>, dst: &Path, incremented: &[&str]) -> Result<()> {
+        let key = "basebackups_005/base_t/tar_partitions/part_001.tar";
+        put_bytes(s, key, tar).await;
+        let set = incremented.iter().map(|p| p.to_string()).collect();
+        unpack_part(&Settings::default(), s, key, dst, Arc::new(set)).await
+    }
+
+    #[tokio::test]
+    async fn unpack_entry_links_specials_and_failures() {
+        use tar::EntryType::{Directory, Fifo, Regular, Symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        let dst = dir.path().join("restore");
+
+        let ok = tar_with(&[("lnk", Symlink, "elsewhere", b""), ("fifo", Fifo, "", b"")]);
+        unpack(&s, ok, &dst, &[]).await.unwrap();
+        assert_eq!(
+            std::fs::read_link(dst.join("lnk")).unwrap(),
+            Path::new("elsewhere")
+        );
+        assert!(!dst.join("fifo").exists(), "special files skipped");
+
+        let err = unpack(&s, tar_with(&[("bare", Symlink, "", b"")]), &dst, &[]).await;
+        assert!(format!("{:#}", err.unwrap_err()).contains("symlink without target"));
+
+        let long = "d".repeat(300);
+        let err = unpack(&s, tar_with(&[(&long, Directory, "", b"")]), &dst, &[]).await;
+        assert!(format!("{:#}", err.unwrap_err()).contains("unpack"));
+
+        std::fs::write(dst.join("inc"), b"base").unwrap();
+        let tar = tar_with(&[("inc", Regular, "", b"not an increment")]);
+        let err = unpack(&s, tar, &dst, &["inc"]).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("apply increment inc"),
+            "{err:#}"
+        );
+
+        let failing = fault_store(s, |op, _| op == Op::Get);
+        let err = unpack(&failing, Vec::new(), &dst, &[]).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("get basebackups_005/"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_chain_rejects_cycles_and_overlong_chains() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        let link = |from: &str| BackupSentinelDtoV2 {
+            sentinel: BackupSentinelDto {
+                increment_from: Some(from.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        put_sentinel(&s, "loop", &link("loop")).await;
+        let err = build_chain(&s, "loop").await.unwrap_err();
+        assert!(err.to_string().contains("cycle"), "{err:#}");
+        for i in 0..70 {
+            put_sentinel(&s, &format!("c{i}"), &link(&format!("c{}", i + 1))).await;
+        }
+        let err = build_chain(&s, "c0").await.unwrap_err();
+        assert!(err.to_string().contains("longer than 64"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn handle_fails_when_dst_cannot_be_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        put_sentinel(&s, "base_x", &BackupSentinelDtoV2::default()).await;
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"").unwrap();
+        let err = handle(&Settings::default(), s, "base_x", &blocker.join("sub"))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("create_dir_all"), "{err:#}");
+    }
+
+    /// procfs refuses chmod with EPERM, even for root
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn chmod_failures_name_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        let proc_self = Path::new("/proc/self");
+
+        let tar = tar_with(&[("fd", tar::EntryType::Directory, "", b"")]);
+        let err = unpack(&s, tar, proc_self, &[]).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("chmod dir /proc/self/fd"),
+            "{err:#}"
+        );
+
+        put_sentinel(&s, "base_x", &BackupSentinelDtoV2::default()).await;
+        let err = handle(&Settings::default(), s, "base_x", proc_self)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("chmod /proc/self"), "{err:#}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tablespace_symlink_restore_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let spec_of = |names: &[&str], loc: &Path| {
+            let mut spec = TablespaceSpec::new("/d");
+            for n in names {
+                spec.tablespace_names.push(n.to_string());
+                let location = loc.to_string_lossy().into_owned();
+                let symlink = format!("pg_tblspc/{n}");
+                spec.locations
+                    .insert(n.to_string(), TablespaceLocation { location, symlink });
+            }
+            spec
+        };
+        let ts = root.join("ts");
+
+        // Replace stale links and skip tablespaces without a location.
+        let dst = root.join("a");
+        std::fs::create_dir_all(dst.join("pg_tblspc")).unwrap();
+        std::os::unix::fs::symlink("/stale", dst.join("pg_tblspc/1")).unwrap();
+        let mut spec = spec_of(&["1"], &ts);
+        spec.tablespace_names.push("2".into());
+        restore_tablespace_symlinks(&dst, &spec, &[]).await.unwrap();
+        assert_eq!(std::fs::read_link(dst.join("pg_tblspc/1")).unwrap(), ts);
+
+        // real dir in the way
+        std::fs::create_dir(dst.join("pg_tblspc/3")).unwrap();
+        let err = restore_tablespace_symlinks(&dst, &spec_of(&["3"], &ts), &[]).await;
+        assert!(err.unwrap_err().to_string().contains("not a symlink"));
+
+        // Exceed NAME_MAX to make symlink creation fail.
+        let long = "9".repeat(300);
+        let err = restore_tablespace_symlinks(&dst, &spec_of(&[&long], &ts), &[]).await;
+        assert!(err.is_err());
+
+        // location under a regular file
+        let file = root.join("file");
+        std::fs::write(&file, b"").unwrap();
+        let err = restore_tablespace_symlinks(&dst, &spec_of(&["4"], &file.join("x")), &[]).await;
+        assert!(format!("{:#}", err.unwrap_err()).contains("create tablespace dir"));
+
+        // Root can write to pg_tblspc despite its permissions.
+        use std::os::unix::fs::PermissionsExt;
+        let ro = std::fs::Permissions::from_mode(0o555);
+        std::fs::set_permissions(dst.join("pg_tblspc"), ro).unwrap();
+        let err = restore_tablespace_symlinks(&dst, &spec_of(&["5"], &ts), &[]).await;
+        let rw = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(dst.join("pg_tblspc"), rw).unwrap();
+        assert!(format!("{:#}", err.unwrap_err()).contains("symlink"));
+
+        // pg_tblspc itself is a regular file
+        let dst = root.join("b");
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("pg_tblspc"), b"").unwrap();
+        let err = restore_tablespace_symlinks(&dst, &spec_of(&["1"], &ts), &[]).await;
+        assert!(format!("{:#}", err.unwrap_err()).contains("create pg_tblspc"));
     }
 }

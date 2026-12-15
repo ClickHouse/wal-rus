@@ -1,6 +1,6 @@
 #!/bin/sh
-# Boot a replication-enabled trust cluster and run the passed command with the
-# cluster's PG* env exported. Drives the pg-vm-test CI lane:
+# Start PostgreSQL with replication and trust authentication. Export PG*
+# connection settings before running the command.
 #
 #   ci/vm_test_cluster.sh cargo test --features vm-test --locked
 #

@@ -60,7 +60,7 @@ pub async fn handle(
     };
 
     if to_copy.is_empty() {
-        tracing::info!(target = "copy", "no backups to copy");
+        tracing::info!(target: "copy", "no backups to copy");
         return Ok(());
     }
 
@@ -86,9 +86,9 @@ pub async fn handle(
         "copy",
         |(key, res): (String, Result<()>)| {
             match res {
-                Ok(()) => tracing::info!(target = "copy", "copied {key}"),
+                Ok(()) => tracing::info!(target: "copy", "copied {key}"),
                 Err(e) => {
-                    tracing::warn!(target = "copy", "copy {key}: {e:#}");
+                    tracing::warn!(target: "copy", "copy {key}: {e:#}");
                     last_err = Some(e);
                 }
             }
@@ -118,10 +118,10 @@ async fn copy_one(src: &DynStorage, dst: &DynStorage, key: &str) -> Result<()> {
     if let Some(loc) = src.copy_source(key) {
         match dst.copy_within(&loc, key).await {
             Ok(()) => return Ok(()),
-            Err(crate::storage::StorageError::Unimplemented(_)) => {}
-            Err(e) => {
-                tracing::debug!(target = "copy", "server-side copy {key}: {e}; streaming")
-            }
+            Err(e) => tracing::debug!(
+                target: "copy",
+                "server-side copy of {key} failed: {e}. Copying through walrus"
+            ),
         }
     }
     let body = src.get(key).await.with_context(|| format!("get {key}"))?;
@@ -194,14 +194,13 @@ mod tests {
     use std::num::NonZeroU64;
 
     use super::*;
+    use crate::pg::backup::test_fixtures::{Op, fault_store, trace_all};
     use crate::pg::backup::{
         BackupSentinelDto, BackupSentinelDtoV2, format_backup_name, sentinel_key,
     };
     use crate::pg::wal::segment::DEFAULT_WAL_SEG_SIZE;
+    use crate::storage::AsyncReader;
     use crate::storage::fs::FsStorage;
-    use crate::storage::{
-        AsyncReader, ObjectStream, Result as StorageResult, Storage, StorageError,
-    };
     use std::sync::Arc;
 
     fn fs(dir: &std::path::Path) -> DynStorage {
@@ -344,46 +343,134 @@ mod tests {
         );
     }
 
-    /// Destination whose `put` always fails — drives the best-effort sweep's
-    /// failure accumulation + `last_err` return
-    struct FailPut;
-    #[async_trait::async_trait]
-    impl Storage for FailPut {
-        fn describe(&self) -> String {
-            "failput".into()
-        }
-        async fn put(&self, key: &str, _b: AsyncReader, _h: Option<u64>) -> StorageResult<()> {
-            Err(StorageError::Transport(format!("put {key} denied")))
-        }
-        async fn get(&self, _k: &str) -> StorageResult<AsyncReader> {
-            Err(StorageError::Unimplemented("get"))
-        }
-        async fn exists(&self, _k: &str) -> StorageResult<bool> {
-            Ok(false)
-        }
-        async fn list(&self, _p: &str) -> StorageResult<ObjectStream> {
-            Err(StorageError::Unimplemented("list"))
-        }
-        async fn delete(&self, _k: &str) -> StorageResult<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test]
     async fn copy_failures_surface_last_error() {
+        trace_all();
         let dir = tempfile::tempdir().unwrap();
         let src = fs(dir.path());
         let seg = DEFAULT_WAL_SEG_SIZE;
         let name = format_backup_name(1, seg, seg);
         seed_backup(&src, &name, seg, seg + 0x100).await;
+        // Fail both server-side copy and the fallback upload.
+        let dst = fault_store(fs(&dir.path().join("dst")), |op, _| {
+            matches!(op, Op::CopyWithin | Op::Put)
+        });
+        assert_eq!(
+            dst.describe(),
+            format!("fault({})", fs(&dir.path().join("dst")).describe())
+        );
         let err = handle(
             &Settings::default(),
             src,
-            Arc::new(FailPut),
+            dst,
             args(Some(&name), false, false),
         )
         .await
         .unwrap_err();
-        assert!(format!("{err:#}").contains("denied"), "{err:#}");
+        assert!(format!("{err:#}").contains("injected Put"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn no_server_side_copy_streams_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = DEFAULT_WAL_SEG_SIZE;
+        let name = format_backup_name(1, seg, seg);
+        let raw = fs(dir.path());
+        seed_backup(&raw, &name, seg, seg + 0x100).await;
+        let src = fault_store(raw, |op, _| op == Op::CopySource);
+        let dst = fs(&dir.path().join("dst"));
+        handle(
+            &Settings::default(),
+            src,
+            dst.clone(),
+            args(Some(&name), false, false),
+        )
+        .await
+        .unwrap();
+        assert!(dst.exists(&sentinel_key(&name)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn name_resolution_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = fs(&dir.path().join("dst"));
+        let s = Settings::default();
+        let err = handle(&s, fs(dir.path()), dst.clone(), args(None, false, false))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("is required"), "{err:#}");
+        let err = handle(
+            &s,
+            fs(dir.path()),
+            dst,
+            args(Some("base_nope"), false, false),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn listing_errors_surface() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = DEFAULT_WAL_SEG_SIZE;
+        let name = format_backup_name(1, seg, seg);
+        seed_backup(&fs(dir.path()), &name, seg, seg + 0x100).await;
+        let dst = fs(&dir.path().join("dst"));
+        let s = Settings::default();
+        let deny_backup = fault_store(fs(dir.path()), |op, p| {
+            op == Op::List && p.contains("base_")
+        });
+        let err = handle(
+            &s,
+            deny_backup,
+            dst.clone(),
+            args(Some(&name), false, false),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("list basebackups_005/base_"),
+            "{err:#}"
+        );
+        let deny_wal = fault_store(fs(dir.path()), |op, p| {
+            op == Op::List && p.starts_with("wal")
+        });
+        let err = handle(&s, deny_wal, dst, args(Some(&name), false, false))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("list wal_005/"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn with_history_bounds_by_finish_and_timeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = fs(dir.path());
+        let seg = DEFAULT_WAL_SEG_SIZE;
+        let name = format_backup_name(1, 2 * seg, seg);
+        seed_backup(&src, &name, 2 * seg, 3 * seg + 0x100).await;
+        let seg_name = |tli: u32, g: u32| format!("{tli:08X}{:08X}{g:08X}", 0u32);
+        for (tli, g) in [(1, 1), (1, 3), (1, 4), (2, 1)] {
+            let key = format!("{}/{}", crate::pg::WAL_FOLDER, seg_name(tli, g));
+            put_bytes(&src, &key, vec![0u8; 16]).await;
+        }
+        // Force streaming for the oldest segment only.
+        let src = fault_store(src, |op, k| {
+            op == Op::CopySource && k.ends_with("000000010000000000000001")
+        });
+        let dst = fs(&dir.path().join("dst"));
+        handle(
+            &Settings::default(),
+            src,
+            dst.clone(),
+            args(Some(&name), false, true),
+        )
+        .await
+        .unwrap();
+        let wal = list_keys(&dst, &format!("{}/", crate::pg::WAL_FOLDER)).await;
+        let want: Vec<String> = [(1, 1), (1, 3)]
+            .map(|(t, g)| format!("{}/{}", crate::pg::WAL_FOLDER, seg_name(t, g)))
+            .into();
+        assert_eq!(wal, want);
     }
 }

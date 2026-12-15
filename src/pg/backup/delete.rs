@@ -90,7 +90,7 @@ pub async fn collect_records(storage: &DynStorage) -> Result<Vec<BackupRecord>> 
         match fetch_record(storage, &name).await {
             Ok(r) => out.push(r),
             Err(e) => {
-                tracing::warn!(target = "delete", "skip {name}: {e:#}");
+                tracing::warn!(target: "delete", "skip {name}: {e:#}");
             }
         }
     }
@@ -269,19 +269,9 @@ fn resolve_before_target(
         } else {
             b.name.starts_with(target)
         };
-        if !hit && matches {
-            hit = true;
-        }
-        if hit {
-            match modifier {
-                DeleteModifier::None => return Ok(Some((*b).clone())),
-                DeleteModifier::FindFull => {
-                    if b.is_full_backup() {
-                        return Ok(Some((*b).clone()));
-                    }
-                }
-                DeleteModifier::Full => unreachable!(),
-            }
+        hit |= matches;
+        if hit && (modifier == DeleteModifier::None || b.is_full_backup()) {
+            return Ok(Some((*b).clone()));
         }
     }
     Ok(None)
@@ -475,10 +465,10 @@ async fn plan_target(
             .find(|b| b.name.starts_with(name))
             .ok_or_else(|| anyhow!("no backup named {name}"))?
     };
-    let to_delete = match modifier {
-        DeleteModifier::FindFull => find_related_backups(backups, resolved),
-        DeleteModifier::None => find_dependant_backups(backups, resolved),
-        DeleteModifier::Full => unreachable!(),
+    let to_delete = if modifier == DeleteModifier::FindFull {
+        find_related_backups(backups, resolved)
+    } else {
+        find_dependant_backups(backups, resolved)
     };
     if let Some(p) = to_delete.iter().find(|b| b.is_permanent) {
         bail!("refusing to delete permanent backup {}", p.name);
@@ -667,9 +657,9 @@ where
 async fn execute_delete(storage: &DynStorage, keys: &[String]) -> Result<()> {
     for k in keys {
         if let Err(e) = storage.delete(k).await {
-            tracing::warn!(target = "delete", "delete {k}: {e:#}");
+            tracing::warn!(target: "delete", "delete {k}: {e:#}");
         } else {
-            tracing::info!(target = "delete", "deleted {k}");
+            tracing::info!(target: "delete", "deleted {k}");
         }
     }
     Ok(())
@@ -1184,5 +1174,148 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn extract_segno_needs_isolated_hex_run() {
+        assert_eq!(try_extract_timeline_seg_no("no hex here"), None);
+        // 25 hex digits leave no 24-wide window with non-hex neighbours
+        assert_eq!(
+            try_extract_timeline_seg_no("0000000100000000000000030"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_records_skips_bad_sentinels_and_surfaces_list_error() {
+        use crate::pg::backup::test_fixtures::{Op, fault_store, put_bytes, put_sentinel};
+        let (_d, s) = empty_store();
+        let bad = crate::pg::backup::sentinel_key("base_000000010000000000000002");
+        put_bytes(&s, &bad, b"{not json".to_vec()).await;
+        put_sentinel(&s, "nohex", &Default::default()).await;
+        assert!(collect_records(&s).await.unwrap().is_empty());
+        let failing = fault_store(s, |op, _| op == Op::List);
+        let err = collect_records(&failing).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("list basebackups_005/"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn before_target_rejects_full_and_future_and_matches_time() {
+        let t0 = Timestamp::now() - Duration::from_secs(3600);
+        let backups = vec![
+            make_record_at("base_000000010000000000000001", 1, t0, true),
+            make_record_at("base_d2", 2, t0 + Duration::from_secs(60), false),
+        ];
+        let err = resolve_before_target(&backups, "base_", DeleteModifier::Full).unwrap_err();
+        assert!(err.to_string().contains("not a supported"), "{err:#}");
+        let future = (Timestamp::now() + Duration::from_secs(3600)).to_string();
+        let err = resolve_before_target(&backups, &future, DeleteModifier::None).unwrap_err();
+        assert!(err.to_string().contains("future"), "{err:#}");
+        let at = (t0 + Duration::from_secs(120)).to_string();
+        let hit = resolve_before_target(&backups, &at, DeleteModifier::FindFull).unwrap();
+        assert_eq!(hit.unwrap().start_seg_no, 1, "FIND_FULL skips delta");
+    }
+
+    #[test]
+    fn retain_find_full_skips_newest_delta_and_after_may_resolve_nothing() {
+        let backups = vec![
+            make_record("base_000000010000000000000001", 1, 1, true, false),
+            make_record("base_d2", 1, 2, false, false),
+        ];
+        let t = resolve_retain_target(&backups, 1, DeleteModifier::FindFull).unwrap();
+        assert_eq!(t.start_seg_no, 1);
+        let none = resolve_retain_after_target(&backups, 5, "base_zzz", DeleteModifier::None);
+        assert!(none.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn plan_refusals_and_filters() {
+        use crate::pg::backup::test_fixtures::put_bytes;
+        let (_d, storage) = empty_store();
+        let folder = crate::pg::BASEBACKUP_FOLDER;
+        put_bytes(&storage, &format!("{folder}/_backup_stray"), vec![]).await;
+        put_bytes(
+            &storage,
+            &format!("{}/stray", crate::pg::WAL_FOLDER),
+            vec![],
+        )
+        .await;
+
+        let err = plan_target(&storage, &[], LATEST, DeleteModifier::None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no backups found"), "{err:#}");
+
+        let perm = make_record("base_000000010000000000000003", 1, 3, true, true);
+        let err = plan_target(&storage, &[perm], LATEST, DeleteModifier::None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("permanent"), "{err:#}");
+
+        let full = make_record("base_000000010000000000000003", 1, 3, true, false);
+        let plan = plan_target(&storage, &[full], LATEST, DeleteModifier::FindFull)
+            .await
+            .unwrap();
+        assert!(plan.objects.is_empty(), "stray key has no backup name");
+
+        let delta = make_record("base_d4", 1, 4, false, false);
+        let err = plan_before(&storage, &[delta], "base_d4", DeleteModifier::None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("incremental"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn garbage_backups_scope_keeps_unparseable_and_inverted_permanent() {
+        use crate::pg::backup::test_fixtures::put_bytes;
+        let (_d, storage) = empty_store();
+        let folder = crate::pg::BASEBACKUP_FOLDER;
+        let old = format!("{folder}/base_000000010000000000000001/x");
+        put_bytes(&storage, &old, vec![]).await;
+        put_bytes(
+            &storage,
+            &format!("{}/stray", crate::pg::WAL_FOLDER),
+            vec![],
+        )
+        .await;
+        let mut inverted = make_record("base_000000010000000000000002", 1, 2, true, true);
+        inverted.finish_lsn = 0;
+        let backups = vec![
+            inverted,
+            make_record("base_000000010000000000000005", 1, 5, true, false),
+        ];
+        let plan = plan_garbage(&storage, &backups, GarbageScope::Backups)
+            .await
+            .unwrap();
+        assert_eq!(plan.objects, [old]);
+        assert!(!less_than_target("wal_005/stray", &backups[1]));
+        assert!(!is_permanent_object(
+            "wal_005/stray",
+            &HashSet::new(),
+            &permanent_wal_set(&backups)
+        ));
+    }
+
+    #[tokio::test]
+    async fn handle_surfaces_list_error_and_tolerates_delete_error() {
+        use crate::pg::backup::test_fixtures::{Op, fault_store, put_bytes};
+        let (_d, inner) = empty_store();
+        let seg = format!("{}/000000010000000000000001", crate::pg::WAL_FOLDER);
+        put_bytes(&inner, &seg, vec![]).await;
+        let op = DeleteOp::Everything { force: false };
+        let deny_delete = fault_store(inner.clone(), |op, _| op == Op::Delete);
+        let plan = handle(deny_delete, op.clone(), true).await.unwrap();
+        assert_eq!(plan.objects, std::slice::from_ref(&seg));
+        assert!(
+            inner.exists(&seg).await.unwrap(),
+            "failed delete is skipped"
+        );
+
+        let deny_wal_list = fault_store(inner, |op, p| op == Op::List && p.starts_with("wal"));
+        let err = handle(deny_wal_list, op, false).await.unwrap_err();
+        assert!(format!("{err:#}").contains("list wal_005/"), "{err:#}");
     }
 }

@@ -69,7 +69,7 @@ pub async fn serve(
         push_timeout,
     });
 
-    spawn_sigusr1_listener();
+    spawn_sigusr1_listener()?;
     #[cfg(target_os = "linux")]
     {
         systemd::notify("READY=1");
@@ -78,27 +78,22 @@ pub async fn serve(
 
     loop {
         let (stream, _) = listener.accept().await?;
-        let d = daemon.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle_conn(stream, d).await {
-                tracing::error!("daemon conn: {e:#}");
-            }
-        });
+        tokio::spawn(handle_conn(stream, daemon.clone()));
     }
 }
 
 /// Reload logging config on SIGUSR1, matching wal-g's signal handler
-fn spawn_sigusr1_listener() {
+fn spawn_sigusr1_listener() -> Result<()> {
+    let mut sig = signal(SignalKind::user_defined1()).context("listen for SIGUSR1")?;
     tokio::spawn(async move {
-        let Ok(mut sig) = signal(SignalKind::user_defined1()) else {
-            tracing::warn!("SIGUSR1 listener unavailable");
-            return;
-        };
-        while sig.recv().await.is_some() {
+        // recv yields None only once the runtime shuts down, dropping this task
+        loop {
+            sig.recv().await;
             crate::log::reconfigure();
             tracing::info!("reloaded logging config (SIGUSR1)");
         }
     });
+    Ok(())
 }
 
 /// Resolve a daemon WAL path the way wal-g's getFullPath does. PG's
@@ -123,7 +118,7 @@ fn resolve_pgdata_path(arg: &str, pgdata: Option<&Path>, under_pg_wal: bool) -> 
     }
 }
 
-async fn handle_conn(mut stream: UnixStream, daemon: Arc<Daemon>) -> Result<()> {
+async fn handle_conn(mut stream: UnixStream, daemon: Arc<Daemon>) {
     while let Ok((msg_type, body)) = read_message(&mut stream).await {
         let result = dispatch(msg_type, body, &daemon).await;
         let errored = result.is_err();
@@ -131,7 +126,10 @@ async fn handle_conn(mut stream: UnixStream, daemon: Arc<Daemon>) -> Result<()> 
             tracing::error!("op {msg_type:?} failed: {e:#}");
             MessageType::Error
         });
-        stream.write_u8(resp as u8).await?;
+        if let Err(e) = stream.write_u8(resp as u8).await {
+            tracing::error!("could not send daemon reply: {e}");
+            break;
+        }
         // wal-g's ProcessConnection closes on any handler error and after the
         // terminal WalPush/WalFetch; only a successful Check loops for more
         if errored || matches!(msg_type, MessageType::WalPush | MessageType::WalFetch) {
@@ -139,7 +137,6 @@ async fn handle_conn(mut stream: UnixStream, daemon: Arc<Daemon>) -> Result<()> 
         }
     }
     stream.shutdown().await.ok();
-    Ok(())
 }
 
 async fn dispatch(
@@ -282,6 +279,92 @@ mod tests {
             protocol::encode_args(&["000000010000000000000099", dst.to_str().unwrap()]).unwrap();
         let resp = dispatch(MessageType::WalFetch, body, &d).await.unwrap();
         assert_eq!(resp, MessageType::ArchiveNonExistence);
+    }
+
+    /// Log this thread's tracing output to `path`; current_thread tasks log
+    /// here too
+    fn capture_logs(path: &Path) -> tracing::subscriber::DefaultGuard {
+        let file = std::fs::File::create(path).unwrap();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(file)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_default(sub)
+    }
+
+    async fn wait_for_log(path: &Path, needle: &str) {
+        while !std::fs::read_to_string(path).unwrap().contains(needle) {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Opening a FIFO for reading blocks until a writer opens it.
+    fn fifo_segment(dir: &Path) -> PathBuf {
+        use std::os::unix::ffi::OsStrExt;
+        let path = dir.join("000000010000000000000001");
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c is a valid NUL-terminated path
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        path
+    }
+
+    /// Unblock the reader by opening the FIFO for writing.
+    async fn release_fifo(path: PathBuf) {
+        tokio::task::spawn_blocking(move || std::fs::write(path, b"x"))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wal_push_times_out_on_stalled_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(&dir.path().join("store"), Duration::from_millis(1));
+        let fifo = fifo_segment(dir.path());
+        let body = fifo.to_str().unwrap().as_bytes().to_vec();
+        let err = dispatch(MessageType::WalPush, body, &d).await.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        release_fifo(fifo).await;
+    }
+
+    #[tokio::test]
+    async fn conn_ends_when_client_leaves_before_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(&dir.path().join("store"), DEFAULT_PUSH_TIMEOUT);
+        let (server, mut client) = UnixStream::pair().unwrap();
+        protocol::write_message(&mut client, MessageType::Check, &[])
+            .await
+            .unwrap();
+        drop(client);
+        // A buffered request can still be read after the client closes its socket.
+        handle_conn(server, d).await;
+    }
+
+    #[tokio::test]
+    async fn sigusr1_reloads_logging() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("log");
+        let _guard = capture_logs(&logs);
+        spawn_sigusr1_listener().unwrap();
+        // SAFETY: tokio's SIGUSR1 handler is registered above
+        assert_eq!(unsafe { libc::raise(libc::SIGUSR1) }, 0);
+        wait_for_log(&logs, "reloaded logging config").await;
+    }
+
+    #[tokio::test]
+    async fn wal_fetch_write_failure_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let seg = "000000010000000000000001";
+        std::fs::create_dir_all(store.join(crate::pg::WAL_FOLDER)).unwrap();
+        std::fs::write(store.join(crate::pg::WAL_FOLDER).join(seg), b"wal").unwrap();
+        let d = test_daemon(&store, DEFAULT_PUSH_TIMEOUT);
+        // destination parent is a regular file
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"").unwrap();
+        let dst = blocker.join("out");
+        let body = protocol::encode_args(&[seg, dst.to_str().unwrap()]).unwrap();
+        dispatch(MessageType::WalFetch, body, &d).await.unwrap_err();
     }
 
     #[tokio::test]

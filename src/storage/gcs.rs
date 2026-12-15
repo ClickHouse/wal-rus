@@ -9,7 +9,7 @@
 //! Env: GOOGLE_APPLICATION_CREDENTIALS, WALG_GS_PREFIX (parsed by config layer)
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use aws_lc_rs::rand::SystemRandom;
@@ -26,10 +26,11 @@ use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
 
 use super::{
-    AsyncReader, CopySource, ObjectMeta, ObjectStream, PutIfAbsentOutcome, Result, Storage,
-    StorageError, UploadBody, is_transient_status,
+    AsyncReader, CopySource, ObjectMeta, ObjectStream, Result, Storage, StorageError, UploadBody,
+    is_transient_status,
 };
 use crate::retry::{RetryPolicy, with_retry};
+use crate::time::Timestamp;
 
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const STORAGE_HOST: &str = "https://storage.googleapis.com";
@@ -91,8 +92,7 @@ impl GcsStorage {
         let client = Client::builder()
             .connect_timeout(crate::storage::CONNECT_TIMEOUT)
             .read_timeout(crate::storage::READ_TIMEOUT)
-            .build()
-            .map_err(|e| StorageError::Config(e.to_string()))?;
+            .build()?;
 
         // Emulator mode: a fake-gcs-server endpoint serves the JSON API over
         // plain HTTP and ignores auth. Skip credentials + the oauth2 token mint
@@ -140,10 +140,6 @@ impl GcsStorage {
     }
 
     async fn access_token(&self) -> Result<String> {
-        // Emulator mode: fake-gcs-server ignores the bearer token
-        if matches!(self.token_source, TokenSource::None) {
-            return Ok("emulator".into());
-        }
         let mut guard = self.token.lock().await;
         let now = SystemTime::now();
         if let Some(c) = guard.as_ref()
@@ -154,7 +150,8 @@ impl GcsStorage {
 
         // Both sources answer with the same OAuth2 token document
         let req = match &self.token_source {
-            TokenSource::None => unreachable!("handled above"),
+            // fake-gcs-server ignores the bearer token
+            TokenSource::None => return Ok("emulator".into()),
             TokenSource::Static(sa) => self.jwt_bearer_request(sa, now)?,
             TokenSource::Imds { endpoint, client } => client
                 .get(format!("{endpoint}{METADATA_TOKEN_PATH}"))
@@ -191,10 +188,7 @@ impl GcsStorage {
         sa: &ServiceAccount,
         now: SystemTime,
     ) -> Result<reqwest::RequestBuilder> {
-        let now_secs = now
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| StorageError::Auth(e.to_string()))?
-            .as_secs();
+        let now_secs = Timestamp::from(now).unix_secs();
         let header = serde_json::json!({"alg":"RS256","typ":"JWT"});
         let claims = serde_json::json!({
             "iss": sa.client_email,
@@ -213,7 +207,7 @@ impl GcsStorage {
         let mut sig = vec![0u8; key_pair.public_key().modulus_len()];
         key_pair
             .sign(&RSA_PKCS1_SHA256, &rng, signing_input.as_bytes(), &mut sig)
-            .map_err(|e| StorageError::Auth(format!("rsa sign: {e}")))?;
+            .expect("signature buffer sized to modulus");
         let s_b64 = URL_SAFE_NO_PAD.encode(&sig);
         let jwt = format!("{signing_input}.{s_b64}");
 
@@ -230,9 +224,9 @@ impl GcsStorage {
         Ok(self.client.request(method, url).bearer_auth(token))
     }
 
-    fn upload_url(&self, key: &str, precondition: &str) -> String {
+    fn upload_url(&self, key: &str) -> String {
         format!(
-            "{}/upload/storage/v1/b/{}/o?uploadType=media{precondition}&name={}",
+            "{}/upload/storage/v1/b/{}/o?uploadType=media&name={}",
             self.host,
             self.cfg.bucket,
             utf8_percent_encode(&self.full_key(key), NON_ALPHANUMERIC),
@@ -340,8 +334,7 @@ fn imds_source(endpoint: String) -> Result<TokenSource> {
         .timeout(Duration::from_secs(5))
         .connect_timeout(Duration::from_secs(1))
         .no_proxy()
-        .build()
-        .map_err(|e| StorageError::Config(format!("metadata client: {e}")))?;
+        .build()?;
     Ok(TokenSource::Imds { endpoint, client })
 }
 
@@ -388,28 +381,8 @@ impl Storage for GcsStorage {
 
     async fn put(&self, key: &str, body: AsyncReader, size_hint: Option<u64>) -> Result<()> {
         let body = UploadBody::read(body, size_hint, BUFFERED_UPLOAD_LIMIT).await?;
-        let resp = self.upload(&self.upload_url(key, ""), body).await?;
+        let resp = self.upload(&self.upload_url(key), body).await?;
         check_status(resp, "gcs put").await.map(drop)
-    }
-
-    async fn put_if_absent(
-        &self,
-        key: &str,
-        body: AsyncReader,
-        size_hint: Option<u64>,
-    ) -> Result<PutIfAbsentOutcome> {
-        // ifGenerationMatch=0 returns 412 when an object already exists, including
-        // when an earlier attempt wrote it but lost its response
-        let body = UploadBody::read(body, size_hint, BUFFERED_UPLOAD_LIMIT).await?;
-        let url = self.upload_url(key, "&ifGenerationMatch=0");
-        let resp = self.upload(&url, body).await?;
-        match resp.status() {
-            st if st.is_success() => Ok(PutIfAbsentOutcome::Created),
-            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => {
-                Ok(PutIfAbsentOutcome::AlreadyExists)
-            }
-            _ => Err(http_error(resp, "gcs put_if_absent").await),
-        }
     }
 
     async fn get(&self, key: &str) -> Result<AsyncReader> {
@@ -551,10 +524,8 @@ mod tests {
         // The PEM decoder decodes the base64 body and tags the section kind; the
         // 3-byte payload isn't a real key, only the armor handling is exercised
         let pem = "-----BEGIN PRIVATE KEY-----\nAAEC\n-----END PRIVATE KEY-----\n";
-        match PrivateKeyDer::from_pem_slice(pem.as_bytes()).unwrap() {
-            PrivateKeyDer::Pkcs8(der) => assert_eq!(der.secret_pkcs8_der(), &[0, 1, 2]),
-            other => panic!("expected pkcs8, got {other:?}"),
-        }
+        let key = PrivateKeyDer::from_pem_slice(pem.as_bytes()).unwrap();
+        assert!(matches!(key, PrivateKeyDer::Pkcs8(der) if der.secret_pkcs8_der() == [0, 1, 2]));
     }
 
     #[test]
@@ -629,11 +600,11 @@ mod tests {
         let h = hits.clone();
         let base = serve(move |req| {
             h.fetch_add(1, Ordering::SeqCst);
-            if req.path != METADATA_TOKEN_PATH
-                || req.headers.get("metadata-flavor").map(String::as_str) != Some("Google")
-            {
-                return Resp::new(403);
-            }
+            assert_eq!(req.path, METADATA_TOKEN_PATH);
+            assert_eq!(
+                req.headers.get("metadata-flavor").map(String::as_str),
+                Some("Google")
+            );
             Resp::new(200).body(
                 b"{\"access_token\":\"vmtok\",\"expires_in\":3599,\"token_type\":\"Bearer\"}"
                     .to_vec(),
@@ -761,7 +732,7 @@ mod tests {
                         None => Resp::new(404).body(b"{\"error\":{\"code\":404}}".to_vec()),
                     }
                 }
-                "DELETE" => {
+                _ => {
                     let key = pct_decode(p.rsplit("/o/").next().unwrap_or(""));
                     if o.lock().unwrap().remove(&key).is_some() {
                         Resp::new(204)
@@ -769,7 +740,6 @@ mod tests {
                         Resp::new(404)
                     }
                 }
-                _ => Resp::new(400),
             }
         })
         .await;
@@ -798,6 +768,15 @@ mod tests {
         let src2 = s.copy_source("c.zst").unwrap();
         s.copy_within(&src2, "multi.zst").await.unwrap();
         assert_eq!(read_all(s.get("multi.zst").await.unwrap()).await, b"three");
+        let gone = s.copy_source("gone.zst").unwrap();
+        assert!(matches!(
+            s.copy_within(&gone, "e.zst").await,
+            Err(StorageError::NotFound(_))
+        ));
+        // over the buffer limit streams in one attempt
+        let hint = Some(BUFFERED_UPLOAD_LIMIT + 1);
+        s.put("big.zst", reader(b"streamed"), hint).await.unwrap();
+        assert_eq!(read_all(s.get("big.zst").await.unwrap()).await, b"streamed");
 
         s.delete("a.zst").await.unwrap();
         assert!(!s.exists("a.zst").await.unwrap());
@@ -805,35 +784,22 @@ mod tests {
         s.delete("ghost").await.unwrap();
     }
 
-    /// Generate a throwaway 2048-bit RSA key via openssl; None when openssl
-    /// is unavailable so local runs without it skip rather than fail (the
-    /// coverage CI lane has openssl)
-    fn openssl_rsa_key() -> Option<String> {
-        let out = std::process::Command::new("openssl")
-            .args([
-                "genpkey",
-                "-algorithm",
-                "RSA",
-                "-pkeyopt",
-                "rsa_keygen_bits:2048",
-            ])
-            .output()
-            .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8(out.stdout).ok())
-            .flatten()
+    /// Throwaway 2048-bit RSA key as PKCS#8 PEM
+    fn rsa_pem() -> String {
+        use aws_lc_rs::encoding::AsDer;
+        use aws_lc_rs::rsa::KeySize;
+        let der = RsaKeyPair::generate(KeySize::Rsa2048)
+            .unwrap()
+            .as_der()
+            .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+        format!("-----BEGIN PRIVATE KEY-----\n{b64}\n-----END PRIVATE KEY-----\n")
     }
 
     #[tokio::test]
     async fn access_token_mints_jwt_and_caches() {
         use crate::storage::test_http::{Resp, serve};
         use std::sync::atomic::{AtomicU32, Ordering};
-
-        let Some(pem) = openssl_rsa_key() else {
-            eprintln!("skip access_token_mints_jwt_and_caches: openssl unavailable");
-            return;
-        };
 
         let hits = Arc::new(AtomicU32::new(0));
         let h = hits.clone();
@@ -854,7 +820,7 @@ mod tests {
             host: "http://127.0.0.1:1".into(), // unused: access_token only hits token_uri
             token_source: TokenSource::Static(ServiceAccount {
                 client_email: "svc@test.iam.gserviceaccount.com".into(),
-                private_key: pem,
+                private_key: rsa_pem(),
                 token_uri: Some(format!("{token_base}/token")),
             }),
             token: Arc::new(Mutex::new(None)),
@@ -876,33 +842,18 @@ mod tests {
         use crate::storage::test_http::{Req, Resp, reader, serve};
         use std::sync::atomic::{AtomicU32, Ordering};
 
-        // Fail each upload once with 503, then return 412 for conditional retries
+        // Fail the upload once with 503
         let puts = Arc::new(AtomicU32::new(0));
-        let conditional = Arc::new(AtomicU32::new(0));
-        let (p, c) = (puts.clone(), conditional.clone());
-        let base = serve(move |req: &Req| {
-            if req.query("ifGenerationMatch") == Some("0") {
-                match c.fetch_add(1, Ordering::SeqCst) {
-                    0 => Resp::new(503),
-                    _ => Resp::new(412),
-                }
-            } else {
-                match p.fetch_add(1, Ordering::SeqCst) {
-                    0 => Resp::new(503),
-                    _ => Resp::new(200).body(b"{}".to_vec()),
-                }
-            }
+        let p = puts.clone();
+        let base = serve(move |_: &Req| match p.fetch_add(1, Ordering::SeqCst) {
+            0 => Resp::new(503),
+            _ => Resp::new(200).body(b"{}".to_vec()),
         })
         .await;
 
         let s = emulator(base);
         s.put("a", reader(b"hello"), None).await.unwrap();
         assert_eq!(puts.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            s.put_if_absent("b", reader(b"hello"), None).await.unwrap(),
-            PutIfAbsentOutcome::AlreadyExists
-        );
-        assert_eq!(conditional.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -953,5 +904,84 @@ mod tests {
             s.exists("denied").await,
             Err(StorageError::Http { status: 403, .. })
         ));
+    }
+
+    #[test]
+    fn private_key_formats_and_garbage_rejected() {
+        let rsa1 = "-----BEGIN RSA PRIVATE KEY-----\nAAEC\n-----END RSA PRIVATE KEY-----\n";
+        let ec = "-----BEGIN EC PRIVATE KEY-----\nAAEC\n-----END EC PRIVATE KEY-----\n";
+        let bad = "-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n";
+        for (pem, want) in [
+            (rsa1, "rsa key parse"),
+            (ec, "unsupported private key format"),
+            (bad, "read private key"),
+        ] {
+            let err = parse_pkcs8_or_pkcs1(pem).err().unwrap();
+            assert!(err.to_string().contains(want), "{err}");
+        }
+    }
+
+    #[test]
+    fn config_reads_credentials_file_and_bare_emulator_host() {
+        let cfg = |credentials_path: Option<String>, endpoint: Option<&str>| GcsConfig {
+            bucket: "b".into(),
+            prefix: "p".into(),
+            credentials_path,
+            endpoint: endpoint.map(Into::into),
+        };
+        let s = GcsStorage::new(cfg(None, Some("127.0.0.1:4443/"))).unwrap();
+        assert_eq!(s.host, "http://127.0.0.1:4443");
+
+        let dir = tempfile::tempdir().unwrap();
+        let sa = dir.path().join("sa.json");
+        std::fs::write(&sa, r#"{"client_email":"svc@x","private_key":"k"}"#).unwrap();
+        let s = GcsStorage::new(cfg(Some(sa.to_str().unwrap().into()), None)).unwrap();
+        assert_eq!(s.copy_source("k").unwrap().backend, "gs:svc@x");
+
+        std::fs::write(&sa, "not json").unwrap();
+        let path = Some(sa.to_str().unwrap().to_string());
+        let e = GcsStorage::new(cfg(path, None)).err().unwrap();
+        assert!(e.to_string().contains("parse credentials"), "{e}");
+        let missing = Some(dir.path().join("nope").to_str().unwrap().to_string());
+        let e = GcsStorage::new(cfg(missing, None)).err().unwrap();
+        assert!(e.to_string().contains("read credentials"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn gcs_error_arms_through_mock() {
+        use crate::storage::test_http::{Req, Resp, drain_keys, serve};
+
+        let base = serve(|req: &Req| match req.query("prefix") {
+            Some("p/denied") => Resp::new(403),
+            Some(_) => Resp::new(200).body(b"{\"items\":[{\"name\":\"elsewhere\"}]}".to_vec()),
+            // metadata token request
+            None => Resp::new(403).body(b"no sa".to_vec()),
+        })
+        .await;
+        let s = emulator(base.clone());
+        let mut st = s.list("denied").await.unwrap();
+        assert!(st.next().await.unwrap().is_err());
+        assert_eq!(drain_keys(&s, "").await, ["elsewhere"]);
+
+        let s = GcsStorage {
+            token_source: imds_source(base).unwrap(),
+            ..emulator(String::new())
+        };
+        let e = s.access_token().await.unwrap_err();
+        assert!(
+            matches!(&e, StorageError::Auth(m) if m.contains("no sa")),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gcs_get_surfaces_truncated_body() {
+        use tokio::io::AsyncReadExt;
+        let base = crate::storage::test_http::serve_raw(
+            b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\nabc",
+        )
+        .await;
+        let mut r = emulator(base).get("k").await.unwrap();
+        assert!(r.read_to_end(&mut Vec::new()).await.is_err());
     }
 }

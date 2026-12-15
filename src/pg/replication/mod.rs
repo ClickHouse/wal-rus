@@ -8,6 +8,8 @@ pub mod base_backup;
 pub mod conn;
 pub mod server;
 pub mod stream;
+#[cfg(test)]
+pub(crate) mod test_peer;
 pub mod tls;
 
 pub use base_backup::{ArchiveMeta, BackupEvent, BaseBackupOpts, run_base_backup};

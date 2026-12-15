@@ -38,15 +38,6 @@ pub enum ParsePageError {
     CantSavePartialParser,
 }
 
-#[cfg(feature = "std")]
-#[derive(Debug, Error)]
-pub enum ReadLocationsError {
-    #[error("io: {0}")]
-    Io(#[from] io::Error),
-    #[error(transparent)]
-    Parse(#[from] ParseError),
-}
-
 #[derive(Debug, Default)]
 pub struct WalParser {
     current_record_data: Vec<u8>,
@@ -58,10 +49,6 @@ pub struct WalParser {
 impl WalParser {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn invalidate(&mut self) {
-        self.set_current_record_data(Vec::new());
     }
 
     /// Seed a parser with the leftover head of a record that continues past
@@ -167,12 +154,12 @@ impl WalParser {
             buf: cursor,
             consumed,
         };
-        ar.read_to_alignment()?;
+        ar.read_to_alignment();
 
         // Bytes carrying over a previous record's tail
         let want = core::cmp::min(header.remaining_data_len as usize, WAL_PAGE_SIZE as usize);
         let take_n = want.min(ar.buf.len());
-        let remaining_data = ar.take(take_n, "pageRemainingData")?.to_vec();
+        let remaining_data = ar.take(take_n).to_vec();
 
         // Short tail: page ended before we got the full RemainingDataLen
         if remaining_data.len() != header.remaining_data_len as usize {
@@ -402,11 +389,11 @@ pub fn process_locations_from_page<F: FnMut(BlockLocation)>(
         buf: cursor,
         consumed,
     };
-    ar.read_to_alignment()?;
+    ar.read_to_alignment();
 
     let want = core::cmp::min(header.remaining_data_len as usize, WAL_PAGE_SIZE as usize);
     let take_n = want.min(ar.buf.len());
-    let remaining_data = ar.take(take_n, "pageRemainingData")?;
+    let remaining_data = ar.take(take_n);
 
     // Short tail: prev record continues but we ran out of bytes — buffer
     // & wait for the next page (matches parse_records_from_page)
@@ -537,26 +524,6 @@ pub fn write_locations_to<W: Write>(mut w: W, locations: &[BlockLocation]) -> io
     Ok(())
 }
 
-/// Read locations until the terminal (all-zero) tuple. EOF before terminal
-/// is tolerated (returns what we got) — matches wal-g behavior
-#[cfg(feature = "std")]
-pub fn read_locations_from<R: Read>(mut r: R) -> Result<Vec<BlockLocation>, ReadLocationsError> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 16];
-    loop {
-        match r.read_exact(&mut buf) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(out),
-            Err(e) => return Err(e.into()),
-        }
-        let loc = BlockLocation::from_le_bytes(buf);
-        if loc.is_terminal() {
-            return Ok(out);
-        }
-        out.push(loc);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,8 +539,14 @@ mod tests {
         let mut buf = Vec::new();
         write_locations_to(&mut buf, &locs).unwrap();
         assert_eq!(buf.len(), (locs.len() + 1) * 16);
-        let parsed = read_locations_from(buf.as_slice()).unwrap();
-        assert_eq!(parsed, locs);
+        let (tuples, terminator) = buf.as_chunks::<16>();
+        assert!(terminator.is_empty());
+        let parsed: Vec<_> = tuples
+            .iter()
+            .map(|t| BlockLocation::from_le_bytes(*t))
+            .collect();
+        assert_eq!(parsed[..locs.len()], locs[..]);
+        assert!(parsed[locs.len()].is_terminal());
     }
 
     #[test]
@@ -607,14 +580,6 @@ mod tests {
         p.has_current_record_beginning = false;
         let err = p.save(&mut Vec::new()).unwrap_err();
         assert!(matches!(err, ParsePageError::CantSavePartialParser));
-    }
-
-    #[test]
-    #[cfg(feature = "std")]
-    fn terminator_at_eof_treated_as_terminator() {
-        let buf = [0u8; 16];
-        let parsed = read_locations_from(buf.as_slice()).unwrap();
-        assert!(parsed.is_empty());
     }
 
     #[test]
@@ -954,15 +919,6 @@ mod tests {
     }
 
     #[test]
-    fn invalidate_clears_buffered_head() {
-        let mut p = WalParser::from_current_record_head(vec![1, 2, 3]);
-        assert!(p.has_current_record_beginning());
-        p.invalidate();
-        assert!(p.current_record_data().is_empty());
-        assert!(!p.has_current_record_beginning());
-    }
-
-    #[test]
     #[cfg(feature = "std")]
     fn parse_to_extract_maps_each_variant() {
         assert!(matches!(
@@ -977,6 +933,150 @@ mod tests {
         assert!(matches!(
             parse_to_extract(ParsePageError::CantSavePartialParser),
             ExtractError::Parse(ParseError::PartialPage)
+        ));
+    }
+
+    /// Record and location page walkers must reject `page` alike
+    fn page_err(page: &[u8]) -> ParsePageError {
+        let loc_err = process_locations_from_page(&mut WalParser::new(), page, |_| {}).unwrap_err();
+        let err = WalParser::new().parse_records_from_page(page).unwrap_err();
+        assert_eq!(loc_err.to_string(), err.to_string());
+        err
+    }
+
+    fn first_page(records: &[u8]) -> Vec<u8> {
+        let mut page = long_page_header(0);
+        page.extend_from_slice(&[0u8; 4]);
+        page.extend_from_slice(records);
+        page.resize(PAGE, 0);
+        page
+    }
+
+    #[test]
+    fn malformed_pages_rejected() {
+        let mut nonzero_body = vec![0u8; PAGE];
+        nonzero_body[2000] = 0xFF;
+        assert!(matches!(
+            page_err(&nonzero_body),
+            ParsePageError::Parse(ParseError::ZeroPageHeader)
+        ));
+
+        let mut old_magic = vec![0u8; PAGE];
+        old_magic[..2].copy_from_slice(&0xD10Du16.to_le_bytes());
+        assert!(matches!(
+            page_err(&old_magic),
+            ParsePageError::Parse(ParseError::UnsupportedPageMagic(0xD10D))
+        ));
+
+        let mut zero_record_then_junk = first_page(&[0u8; X_LOG_RECORD_HEADER_SIZE]);
+        zero_record_then_junk[PAGE - 1] = 0xFF;
+        assert!(matches!(
+            page_err(&zero_record_then_junk),
+            ParsePageError::Parse(ParseError::ZeroRecordHeader)
+        ));
+
+        let mut bad_rmid = minimal_record();
+        bad_rmid[17] = 99;
+        assert!(matches!(
+            page_err(&first_page(&bad_rmid)),
+            ParsePageError::Parse(ParseError::BadRmId(99))
+        ));
+    }
+
+    #[test]
+    fn short_page_yields_nothing() {
+        let short = [0xFFu8; 100];
+        let (tail, recs) = WalParser::new().parse_records_from_page(&short).unwrap();
+        assert!(tail.is_empty() && recs.is_empty());
+        #[cfg(feature = "std")]
+        {
+            let mut p = WalParser::new();
+            let locs = extract_locations_from_wal_file(&mut p, short.as_slice()).unwrap();
+            assert!(locs.is_empty());
+        }
+    }
+
+    /// Buffered record head followed by a page that does not continue it
+    #[test]
+    fn missing_continuation_rejected() {
+        let record = block_record(9029);
+        let page1 = first_page(&record[..8152]);
+        let mut page2 = short_page_header(0, 0);
+        page2.resize(PAGE, 0);
+
+        let mut p = WalParser::new();
+        p.parse_records_from_page(&page1).unwrap();
+        let err = p.parse_records_from_page(&page2).unwrap_err();
+        assert!(matches!(
+            err,
+            ParsePageError::Parse(ParseError::ContinuationNotFound)
+        ));
+
+        let mut p = WalParser::new();
+        process_locations_from_page(&mut p, &page1, |_| {}).unwrap();
+        let err = process_locations_from_page(&mut p, &page2, |_| {}).unwrap_err();
+        assert!(matches!(
+            err,
+            ParsePageError::Parse(ParseError::ContinuationNotFound)
+        ));
+    }
+
+    /// Zero bytes too short for a record header end the page cleanly
+    #[test]
+    fn zero_partial_header_at_page_end_is_padding() {
+        // 40 header + 8144 record leaves 8 zero bytes
+        let page = first_page(&block_record(8144));
+        let (_, recs) = WalParser::new().parse_records_from_page(&page).unwrap();
+        assert_eq!(recs.len(), 1);
+        let mut p = WalParser::new();
+        let mut locs = Vec::new();
+        process_locations_from_page(&mut p, &page, |l| locs.push(l)).unwrap();
+        assert_eq!(locs, [BlockLocation::new(100, 200, 300, 7)]);
+        assert!(p.current_record_data().is_empty());
+    }
+
+    /// Skip nonzero padding after a WAL switch header that spans two pages.
+    #[test]
+    fn wal_switch_across_page_skips_rest() {
+        let mut switch = minimal_record();
+        switch[16] = X_LOG_SWITCH;
+        switch[17] = RmId::Xlog as u8;
+        let page1 = first_page(&[block_record(8144), switch[..8].to_vec()].concat());
+        let mut page2 = short_page_header(XLP_FIRST_IS_CONT_RECORD, 16);
+        page2.extend_from_slice(&[0u8; 4]);
+        page2.extend_from_slice(&switch[8..]);
+        page2.resize(PAGE, 0xFF);
+
+        let mut p = WalParser::new();
+        let (_, recs1) = p.parse_records_from_page(&page1).unwrap();
+        assert_eq!(recs1.len(), 1);
+        let (_, recs2) = p.parse_records_from_page(&page2).unwrap();
+        assert_eq!(recs2.len(), 1);
+        assert!(recs2[0].is_wal_switch());
+
+        let mut p = WalParser::new();
+        let mut locs = Vec::new();
+        process_locations_from_page(&mut p, &page1, |l| locs.push(l)).unwrap();
+        assert!(
+            process_locations_from_page(&mut p, &page2, |l| locs.push(l))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(locs, [BlockLocation::new(100, 200, 300, 7)]);
+    }
+
+    /// Reject a second continuation from the previous segment.
+    #[test]
+    fn second_headless_tail_in_segment_rejected() {
+        let mut page = short_page_header(XLP_FIRST_IS_CONT_RECORD, 8);
+        page.extend_from_slice(&[0u8; 4]);
+        page.extend_from_slice(&[0xAB; 8]);
+        page.resize(PAGE, 0);
+        let segment = [page.clone(), page].concat();
+        let err = walk_segment_locations(&segment, |_| {}).err().unwrap();
+        assert!(matches!(
+            err,
+            ExtractError::Parse(ParseError::ContinuationNotFound)
         ));
     }
 }

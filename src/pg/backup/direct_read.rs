@@ -89,13 +89,9 @@ impl DirectReader {
         let offset = self.next_offset;
         self.next_offset += block as u64;
         self.inflight = Some(tokio::task::spawn_blocking(move || {
-            // Short read only happens at EOF; a retry would be misaligned anyway
-            buf.len = loop {
-                match file.read_at(buf.window(block), offset) {
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    r => break r?,
-                }
-            };
+            // Retrying a short O_DIRECT read could start at an unaligned offset.
+            // SA_RESTART restarts an interrupted regular-file pread.
+            buf.len = file.read_at(buf.window(block), offset)?;
             Ok(buf)
         }));
     }
@@ -155,11 +151,9 @@ pub fn temp_dir_supports_o_direct() -> bool {
         .read(true)
         .custom_flags(libc::O_DIRECT)
         .open(probe.path());
-    match opened {
-        Ok(_) => true,
-        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => false,
-        Err(e) => panic!("probe O_DIRECT: {e}"),
-    }
+    let einval = opened.as_ref().err().and_then(io::Error::raw_os_error) == Some(libc::EINVAL);
+    assert!(opened.is_ok() || einval, "probe O_DIRECT: {opened:?}");
+    opened.is_ok()
 }
 
 #[cfg(test)]
@@ -170,11 +164,8 @@ mod tests {
 
     #[tokio::test]
     async fn reads_unaligned_lengths() {
-        if !temp_dir_supports_o_direct() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
-        for len in [
+        let lens = [
             0,
             1,
             ALIGN - 1,
@@ -182,7 +173,13 @@ mod tests {
             2 * ALIGN,
             2 * ALIGN + 17,
             5 * ALIGN + 1,
-        ] {
+        ];
+        // skipped where temp dir refuses O_DIRECT
+        for len in temp_dir_supports_o_direct()
+            .then_some(lens)
+            .into_iter()
+            .flatten()
+        {
             let path = dir.path().join(format!("f{len}"));
             let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
             std::fs::write(&path, &data).unwrap();

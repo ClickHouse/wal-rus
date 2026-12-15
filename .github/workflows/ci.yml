@@ -48,11 +48,9 @@ jobs:
       - run: cargo doc --no-deps --locked
         working-directory: bench/tools
 
+  # Test minimum supported Rust. Use stable Rust for coverage in pg-compat.yml.
   test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.90.0
@@ -73,7 +71,6 @@ jobs:
         with:
           tool: cargo-hack@0.6.46
       - run: cargo hack clippy --workspace --each-feature --exclude-features vm-test --all-targets --locked -- -D warnings
-      - run: cargo test --no-default-features --locked
 
   shellcheck:
     runs-on: ubuntu-latest

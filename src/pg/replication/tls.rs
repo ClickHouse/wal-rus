@@ -161,7 +161,7 @@ pub fn build_client_config(sslmode: SslMode, tls: &TlsParams) -> Result<ClientCo
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .map_err(|e| anyhow!("rustls protocol versions: {e}"))?;
+        .context("rustls protocol versions")?;
 
     let rootcert = tls.rootcert.as_deref();
 
@@ -186,7 +186,7 @@ pub fn build_client_config(sslmode: SslMode, tls: &TlsParams) -> Result<ClientCo
                 // verify-ca: full path validation, only the hostname check is suppressed
                 let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
                     .build()
-                    .map_err(|e| anyhow!("build verify-ca verifier: {e}"))?;
+                    .context("build verify-ca verifier")?;
                 builder
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(SkipHostnameVerifier { inner }))
@@ -507,6 +507,75 @@ HsRAMqj+AEAJ4N1uK9G/PW0ZGo+hRANCAASobCN8ilLXpwq1CNm8ONYZh1SgKKOR\n\
             "{err}"
         );
         std::fs::remove_file(enc).ok();
+    }
+
+    #[test]
+    fn client_auth_material_errors() {
+        let crt = write_tmp("autherr-crt", TEST_CRT);
+        let key = write_tmp("autherr-key", TEST_KEY);
+        let bad_b64 = write_tmp(
+            "autherr-b64",
+            "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n\
+             -----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n",
+        );
+        let bad_der = write_tmp(
+            "autherr-der",
+            "-----BEGIN PRIVATE KEY-----\nAAEC\n-----END PRIVATE KEY-----\n",
+        );
+        let path = |p: &std::path::PathBuf| Some(p.to_str().unwrap().to_string());
+        let err_of = |tls: TlsParams| {
+            format!(
+                "{:#}",
+                build_client_config(SslMode::VerifyCa, &tls).unwrap_err()
+            )
+        };
+
+        let err = err_of(TlsParams {
+            rootcert: Some("/nonexistent/walrus-root.crt".into()),
+            ..Default::default()
+        });
+        assert!(err.contains("load PGSSLROOTCERT=/nonexistent"), "{err}");
+        let err = err_of(TlsParams {
+            cert: Some("/nonexistent/walrus.crt".into()),
+            key: path(&key),
+            ..Default::default()
+        });
+        assert!(err.contains("load PGSSLCERT=/nonexistent"), "{err}");
+        let err = err_of(TlsParams {
+            cert: path(&crt),
+            key: path(&bad_der),
+            ..Default::default()
+        });
+        assert!(err.contains("configure client cert auth"), "{err}");
+
+        let err = load_cert_chain(bad_b64.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("parse PEM"), "{err}");
+        let err = load_private_key(bad_b64.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("parse private key PEM"), "{err}");
+
+        for p in [crt, key, bad_b64, bad_der] {
+            std::fs::remove_file(p).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn ssl_accept_with_invalid_sni_host_errors() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 8];
+            sock.read_exact(&mut req).await.unwrap();
+            sock.write_all(b"S").await.unwrap();
+            sock
+        });
+        let raw = TcpStream::connect(addr).await.unwrap();
+        let err = maybe_upgrade(raw, "bad host", SslMode::Require, &TlsParams::default())
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("invalid host for SNI"), "{err}");
+        server.await.unwrap();
     }
 
     #[tokio::test]

@@ -222,7 +222,7 @@ pub async fn handle(
     }
 
     tracing::info!(
-        target = "backup_push",
+        target: "backup_push",
         "filesystem backup-push from {} (connecting to {}:{} as {})",
         pgdata.display(),
         cfg.host,
@@ -261,7 +261,7 @@ pub async fn handle(
     let label = format!("walrus {}", Timestamp::now().basic());
     let start_lsn = backup_start(&mut conn, &label, args.fast_checkpoint).await?;
     tracing::info!(
-        target = "backup_push",
+        target: "backup_push",
         "pg_backup_start: lsn={} timeline={}",
         format_pg_lsn(start_lsn),
         timeline,
@@ -299,7 +299,7 @@ pub async fn handle(
 
     let n_workers = settings.upload_disk_concurrency.max(1);
     tracing::info!(
-        target = "backup_push",
+        target: "backup_push",
         "packing with upload_disk_concurrency={n_workers}"
     );
 
@@ -364,7 +364,7 @@ pub async fn handle(
     let pg_control = walk.pg_control;
     let tablespaces = walk.tablespaces;
     tracing::info!(
-        target = "backup_push",
+        target: "backup_push",
         "walked {} entries, {} tablespace(s)",
         walk.entry_count,
         tablespaces.len(),
@@ -384,7 +384,7 @@ pub async fn handle(
     // pg_backup_stop: end LSN + non-exclusive backup_label / tablespace_map
     let (end_lsn, labelfile, spcmapfile) = backup_stop(&mut conn, !args.wait_for_archive).await?;
     tracing::info!(
-        target = "backup_push",
+        target: "backup_push",
         "pg_backup_stop at {}",
         format_pg_lsn(end_lsn)
     );
@@ -478,9 +478,6 @@ async fn pack_worker(
             rx.recv().await
         };
         let Some(batch) = batch else { break };
-        if batch.is_empty() {
-            continue;
-        }
         let file_no = counter.fetch_add(1, Ordering::SeqCst) + 1;
         res.max_file_no = res.max_file_no.max(file_no);
         let part_name = format!("part_{file_no:03}.tar");
@@ -603,7 +600,7 @@ async fn append_entry(
             // Vanished mid-backup (DROP TABLE etc.); omit, matching wal-g
             let Some(std_file) = std_file else {
                 tracing::warn!(
-                    target = "backup_push",
+                    target: "backup_push",
                     "{} vanished during backup; skipping",
                     e.abs.display(),
                 );
@@ -614,7 +611,16 @@ async fn append_entry(
             // original header. Otherwise re-encode
             if kept.len() != cand_count {
                 match increment_class_for_blocks(format, e.size, kept) {
-                    DeltaClass::Skip => {
+                    DeltaClass::Increment {
+                        header_bytes: h,
+                        blocks: b,
+                        total_size: t,
+                    } => {
+                        header_bytes = h;
+                        blocks = b;
+                        total_size = t;
+                    }
+                    _ => {
                         res.files.insert(
                             e.tar_path.clone(),
                             FileDescription {
@@ -625,39 +631,6 @@ async fn append_entry(
                             },
                         );
                         return Ok(false);
-                    }
-                    DeltaClass::Increment {
-                        header_bytes: h,
-                        blocks: b,
-                        total_size: t,
-                    } => {
-                        header_bytes = h;
-                        blocks = b;
-                        total_size = t;
-                    }
-                    // Re-encode writes to a Vec so can't fail; ship full
-                    // defensively rather than emit a malformed delta
-                    DeltaClass::Passthrough => {
-                        let file = BufReader::with_capacity(
-                            FILE_READ_BUF,
-                            tokio::fs::File::from_std(std_file),
-                        );
-                        let body = FixedSizeReader::new(file, e.size);
-                        let h = header(e, Kind::Regular, e.size);
-                        builder
-                            .append(&h, body)
-                            .await
-                            .with_context(|| format!("append {}", e.tar_path))?;
-                        res.files.insert(
-                            e.tar_path.clone(),
-                            FileDescription {
-                                is_incremented: false,
-                                is_skipped: false,
-                                mtime: mtime_dt(e.mtime),
-                                updates_count: 0,
-                            },
-                        );
-                        return Ok(true);
                     }
                 }
             } else {
@@ -754,7 +727,7 @@ async fn open_walked(abs: &Path, direct_io_block: Option<usize>) -> Result<Optio
         Ok(r) => Ok(Some(r)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::warn!(
-                target = "backup_push",
+                target: "backup_push",
                 "{} vanished during backup; skipping",
                 abs.display(),
             );
@@ -860,9 +833,7 @@ async fn build_small_tar(entries: &[(&str, &str)]) -> Result<Bytes> {
     let mut b = Writer::new(Vec::new());
     for (name, content) in entries {
         let h = Entry::new(*name, Kind::Regular, content.len() as u64, 0o600, 0);
-        b.append(&h, content.as_bytes())
-            .await
-            .with_context(|| format!("append {name}"))?;
+        b.append(&h, content.as_bytes()).await?;
     }
     let buf = b.finish().await.context("finish tar")?;
     Ok(Bytes::from(buf))
@@ -1046,7 +1017,7 @@ async fn build_delta_context(
     let p = parent?;
     if start_lsn <= p.start_lsn {
         tracing::warn!(
-            target = "backup_push",
+            target: "backup_push",
             "new start LSN <= parent; producing a full backup",
         );
         return None;
@@ -1079,7 +1050,7 @@ async fn build_delta_context(
     match map {
         Ok(map) => {
             tracing::info!(
-                target = "backup_push",
+                target: "backup_push",
                 "delta map: {} dirty page(s)",
                 map.len(),
             );
@@ -1094,7 +1065,7 @@ async fn build_delta_context(
         }
         Err(e) => {
             tracing::warn!(
-                target = "backup_push",
+                target: "backup_push",
                 "delta map build failed ({e:#}); producing a full backup",
             );
             None
@@ -1443,6 +1414,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_walked_tolerates_missing() {
+        trace_all();
         let dir = tempfile::tempdir().unwrap();
         let present = dir.path().join("here");
         std::fs::write(&present, b"x").unwrap();
@@ -1635,5 +1607,498 @@ mod tests {
             }
         }
         assert_eq!(inc_blocks, Some(vec![3]), "settled block 1 must be trimmed");
+    }
+
+    use crate::pg::backup::test_fixtures::{Op, fault_store, fs_store, put_sentinel, trace_all};
+    use crate::pg::backup::test_pg::{Reply, row, serve};
+    use crate::pg::backup::{BackupSentinelDto, BackupSentinelDtoV2, fetch_sentinel};
+
+    const START_LSN: u64 = 0x0300_0028;
+
+    /// Serve backup SQL over a local socket. Use `stop` to answer `pg_backup_stop`.
+    async fn fake_pg(version: &'static str, stop: fn() -> Reply) -> PgConfig {
+        serve(version, move |q| {
+            if q.contains("pg_control_system") {
+                row(&["7"])
+            } else if q.contains("pg_control_checkpoint") {
+                row(&["1"])
+            } else if q.contains("pg_backup_start") {
+                row(&["0/3000028"])
+            } else {
+                assert!(q.contains("pg_backup_stop"), "unscripted query {q}");
+                stop()
+            }
+        })
+        .await
+    }
+
+    fn stop_with_spcmap() -> Reply {
+        row(&[
+            "0/3000100",
+            "START WAL LOCATION: 0/3000028\n",
+            "16384 /ts\n",
+        ])
+    }
+
+    fn sql_settings() -> Settings {
+        Settings {
+            compression: Method::None,
+            ..Default::default()
+        }
+    }
+
+    fn push_args(pgdata: &Path) -> PushArgs {
+        PushArgs {
+            pgdata: Some(pgdata.to_path_buf()),
+            ..Default::default()
+        }
+    }
+
+    fn tar_names(bytes: &[u8]) -> Vec<String> {
+        let mut ar = tar::Archive::new(bytes);
+        ar.entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Save `tablespace_map` from `pg_backup_stop`. Skip sockets and
+    /// symlinks outside `pg_tblspc`.
+    #[tokio::test]
+    async fn handle_full_backup_ships_tablespace_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pgdata");
+        write_file(&root, "PG_VERSION", b"17");
+        write_file(&root, "base/1/1234", b"rel");
+        std::fs::create_dir_all(root.join("pg_logical")).unwrap();
+        std::os::unix::fs::symlink(root.join("PG_VERSION"), root.join("pg_logical/ln")).unwrap();
+        let _sock = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
+        let ts = dir.path().join("ts");
+        write_file(&ts, "PG_17_202406281/1/5", b"spc");
+        std::fs::create_dir_all(root.join("pg_tblspc")).unwrap();
+        std::os::unix::fs::symlink(&ts, root.join("pg_tblspc/16384")).unwrap();
+
+        let store = fs_store(&dir.path().join("store"));
+        let cfg = fake_pg("17.2", stop_with_spcmap).await;
+        let args = PushArgs {
+            full: true,
+            tar_size_threshold: 1 << 20,
+            ..push_args(&root)
+        };
+        handle(&sql_settings(), store.clone(), args, cfg)
+            .await
+            .unwrap();
+
+        let name = format_backup_name(1, START_LSN, crate::pg::wal::segment::wal_segment_size());
+        let sentinel = fetch_sentinel(&store, &name).await.unwrap();
+        let spec = sentinel.sentinel.tablespace_spec.unwrap();
+        assert_eq!(spec.tablespace_names, ["16384"]);
+        assert_eq!(spec.locations["16384"].location, ts.display().to_string());
+        let mut part = Vec::new();
+        let mut r = store.get(&tar_part_key(&name, 2, "")).await.unwrap();
+        r.read_to_end(&mut part).await.unwrap();
+        assert_eq!(tar_names(&part), ["backup_label", "tablespace_map"]);
+        let mut data = Vec::new();
+        let mut r = store.get(&tar_part_key(&name, 1, "")).await.unwrap();
+        r.read_to_end(&mut data).await.unwrap();
+        let names = tar_names(&data);
+        assert!(names.contains(&"base/1/1234".to_string()), "{names:?}");
+        assert!(
+            !names.iter().any(|n| n.contains("ln") || n == "sock"),
+            "{names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_label_upload_failure_surfaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pgdata");
+        write_file(&root, "PG_VERSION", b"17");
+        let store = fault_store(fs_store(&dir.path().join("store")), |op, k| {
+            op == Op::Put && k.contains("part_002")
+        });
+        let cfg = fake_pg("17.2", stop_with_spcmap).await;
+        let err = handle(&sql_settings(), store, push_args(&root), cfg)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("part_002"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn handle_requires_pgdata() {
+        let cfg = fake_pg("17.2", stop_with_spcmap).await;
+        let dir = tempfile::tempdir().unwrap();
+        let err = handle(
+            &sql_settings(),
+            fs_store(dir.path()),
+            PushArgs::default(),
+            cfg,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("requires local PGDATA"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn handle_summaries_need_pg17() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "PG_VERSION", b"16");
+        let cfg = fake_pg("16.3", stop_with_spcmap).await;
+        let args = PushArgs {
+            delta_from_wal_summaries: true,
+            ..push_args(dir.path())
+        };
+        let err = handle(&sql_settings(), fs_store(dir.path()), args, cfg)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("PostgreSQL 17"), "{err:#}");
+    }
+
+    /// Use the original path if canonicalization fails.
+    #[tokio::test]
+    async fn handle_missing_pgdata_fails_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = fake_pg("17.2", stop_with_spcmap).await;
+        let args = push_args(&dir.path().join("missing"));
+        let err = handle(&sql_settings(), fs_store(dir.path()), args, cfg)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("read_dir"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn handle_rejects_increment_format_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = fs_store(dir.path());
+        let seg = crate::pg::wal::segment::wal_segment_size();
+        let parent = BackupSentinelDtoV2 {
+            sentinel: BackupSentinelDto {
+                backup_start_lsn: NonZeroU64::new(seg),
+                increment_from: Some("base_root".into()),
+                increment_count: Some(1),
+                increment_format: IncrementFormat::Native,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        put_sentinel(&store, &format_backup_name(1, seg, seg), &parent).await;
+        let mut settings = sql_settings();
+        settings.delta.max_steps = 5;
+        let cfg = fake_pg("17.2", stop_with_spcmap).await;
+        let err = handle(&settings, store, push_args(dir.path()), cfg)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("increment format mismatch"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn backup_stop_and_query_u64_reject_empty_replies() {
+        let cfg = serve("17.2", |q| {
+            if q.contains("none") {
+                Reply::Rows(Vec::new())
+            } else {
+                row(&["x"])
+            }
+        })
+        .await;
+        let mut conn = ReplicationConn::connect_with(&cfg, false).await.unwrap();
+        let err = query_u64(&mut conn, "SELECT none").await.unwrap_err();
+        assert!(err.to_string().contains("returned no value"), "{err:#}");
+        let err = query_u64(&mut conn, "SELECT x").await.unwrap_err();
+        assert!(err.to_string().contains("parse u64"), "{err:#}");
+
+        let cfg = serve("17.2", |_| Reply::Rows(Vec::new())).await;
+        let mut conn = ReplicationConn::connect_with(&cfg, false).await.unwrap();
+        let err = backup_stop(&mut conn, true).await.unwrap_err();
+        assert!(err.to_string().contains("no row"), "{err:#}");
+
+        let cfg = serve("17.2", |_| Reply::Rows(vec![vec![None]])).await;
+        let mut conn = ReplicationConn::connect_with(&cfg, false).await.unwrap();
+        let err = backup_stop(&mut conn, true).await.unwrap_err();
+        assert!(err.to_string().contains("no LSN"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn pg_control_tar_read_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = build_pg_control_tar(&dir.path().join("gone"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("read "), "{err:#}");
+    }
+
+    #[test]
+    fn batcher_errors_once_workers_drop() {
+        let (tx, rx) = mpsc::channel::<Vec<WalkEntry>>(1);
+        drop(rx);
+        let mut b = Batcher::new(1, tx);
+        let err = b.push(file_entry("a", 1)).unwrap_err();
+        assert!(err.to_string().contains("pack workers dropped"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn fixed_size_reader_pads_past_zero_page() {
+        let want = ZERO_PAGE.len() * 2 + 1;
+        let mut r = FixedSizeReader::new(std::io::Cursor::new(b"ab".to_vec()), want as u64);
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out.len(), want);
+        assert!(out[2..].iter().all(|b| *b == 0));
+    }
+
+    #[tokio::test]
+    async fn open_walked_surfaces_non_enoent() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x").unwrap();
+        let err = open_walked(&file.join("sub"), None).await.err().unwrap();
+        assert!(err.to_string().starts_with("open "), "{err:#}");
+    }
+
+    /// Simulate a listed file whose path cannot be read.
+    fn bogus_entry(tar_path: &str, abs: PathBuf) -> WalkEntry {
+        WalkEntry {
+            abs,
+            ..file_entry(tar_path, 2 * PAGE as u64)
+        }
+    }
+
+    /// Close the upload stream to make writes to the archive part fail.
+    fn closed_part_writer() -> Writer<PartWriter> {
+        let (tx, _) = mpsc::channel(1);
+        Writer::new(PartWriter::new(tx, Arc::new(AtomicU64::new(0))))
+    }
+
+    fn open_part_writer() -> (Writer<PartWriter>, mpsc::Receiver<std::io::Result<Bytes>>) {
+        let (tx, rx) = mpsc::channel(64);
+        (
+            Writer::new(PartWriter::new(tx, Arc::new(AtomicU64::new(0)))),
+            rx,
+        )
+    }
+
+    fn rel_ctx(parent_start_lsn: Option<u64>) -> Option<DeltaContext> {
+        use crate::pg::backup::delta::PagedFileDeltaMap;
+        use crate::pg::walparser::BlockLocation;
+        let mut map = PagedFileDeltaMap::new();
+        map.add_location(BlockLocation {
+            rel: rel(16384, 16400),
+            block_no: 1,
+        });
+        Some(DeltaContext {
+            map: Arc::new(map),
+            format: IncrementFormat::Wi1,
+            parent_files: Arc::new(["base/16384/16400".to_string()].into()),
+            parent_start_lsn: parent_start_lsn.and_then(NonZeroU64::new),
+        })
+    }
+
+    #[tokio::test]
+    async fn append_dir_fails_on_closed_part() {
+        let mut b = closed_part_writer();
+        let dir = WalkEntry {
+            kind: EntryKind::Dir,
+            ..file_entry("base", 0)
+        };
+        let err = append_entry(&mut b, &dir, &None, None, &mut WorkerResult::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("append dir base"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn append_increment_skips_vanished_file() {
+        trace_all();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut b, _rx) = open_part_writer();
+        let e = bogus_entry("base/16384/16400", dir.path().join("gone"));
+        let mut res = WorkerResult::default();
+        let wrote = append_entry(&mut b, &e, &rel_ctx(Some(1)), None, &mut res)
+            .await
+            .unwrap();
+        assert!(!wrote && res.files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn append_increment_open_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x").unwrap();
+        let (mut b, _rx) = open_part_writer();
+        let e = bogus_entry("base/16384/16400", file.join("sub"));
+        let err = append_entry(
+            &mut b,
+            &e,
+            &rel_ctx(Some(1)),
+            None,
+            &mut WorkerResult::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().starts_with("open "), "{err:#}");
+    }
+
+    /// Opening a directory succeeds. Reading it fails with EISDIR.
+    #[tokio::test]
+    async fn append_increment_read_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = bogus_entry("base/16384/16400", dir.path().to_path_buf());
+
+        let (mut b, _rx) = open_part_writer();
+        let err = append_entry(
+            &mut b,
+            &e,
+            &rel_ctx(Some(1)),
+            None,
+            &mut WorkerResult::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().starts_with("page-lsn filter"), "{err:#}");
+
+        let (mut b, _rx) = open_part_writer();
+        let err = append_entry(
+            &mut b,
+            &e,
+            &rel_ctx(None),
+            None,
+            &mut WorkerResult::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().starts_with("append increment"), "{err:#}");
+    }
+
+    /// Worker failing mid-part aborts its armed upload
+    #[tokio::test]
+    async fn pack_worker_read_error_aborts_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(vec![bogus_entry("base/1/1", dir.path().to_path_buf())])
+            .await
+            .unwrap();
+        drop(tx);
+        let err = pack_worker(
+            Arc::new(Mutex::new(rx)),
+            Arc::new(AtomicU32::new(0)),
+            sql_settings(),
+            fs_store(&dir.path().join("store")),
+            "base_x".into(),
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.to_string().starts_with("append base/1/1"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn pack_worker_put_failure_surfaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pgdata");
+        write_file(&root, "PG_VERSION", b"17");
+        let store = fault_store(fs_store(&dir.path().join("store")), |op, _| op == Op::Put);
+        // An upload can fail before the worker sends its next part.
+        let res = pack_worker(
+            walk_batches(&root, 4096).await,
+            Arc::new(AtomicU32::new(0)),
+            sql_settings(),
+            store,
+            "base_x".into(),
+            None,
+        )
+        .await;
+        assert!(res.is_err());
+    }
+
+    fn sample_parent(start_lsn: u64) -> delta::PrevBackupInfo {
+        delta::PrevBackupInfo {
+            name: "base_000000010000000000000002".into(),
+            start_lsn,
+            timeline: 1,
+            finish_lsn: start_lsn,
+            increment_full_name: String::new(),
+            increment_count: 1,
+            is_permanent: false,
+            system_identifier: None,
+            user_data: None,
+            parent_increment_format: None,
+            parent_files: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn delta_context_falls_back_to_full() {
+        trace_all();
+        let dir = tempfile::tempdir().unwrap();
+        let store = fs_store(dir.path());
+        let (settings, args) = (Settings::default(), PushArgs::default());
+        let build = |p, start| {
+            build_delta_context(
+                &settings,
+                &store,
+                Some(p),
+                &args,
+                IncrementFormat::Wi1,
+                dir.path(),
+                1,
+                start,
+            )
+        };
+        let parent = sample_parent(START_LSN);
+        // new start not past parent
+        assert!(build(&parent, START_LSN).await.is_none());
+        // no WAL anywhere for the range
+        assert!(build(&parent, START_LSN + (32 << 20)).await.is_none());
+    }
+
+    /// Restore owner permissions so tempdir cleanup can recurse
+    struct ModeGuard(PathBuf);
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    fn read_only_dir(p: &Path) -> ModeGuard {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o400)).unwrap();
+        ModeGuard(p.to_path_buf())
+    }
+
+    /// Listing works without search permission. `readlink` fails.
+    #[tokio::test]
+    async fn walk_surfaces_tablespace_readlink_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let spc = dir.path().join("pg_tblspc");
+        std::fs::create_dir_all(&spc).unwrap();
+        std::os::unix::fs::symlink(dir.path(), spc.join("16384")).unwrap();
+        let _g = read_only_dir(&spc);
+        let (tx, _rx) = mpsc::channel(8);
+        let root = dir.path().to_path_buf();
+        let err = tokio::task::spawn_blocking(move || walk_data_dir(&root, 1 << 20, tx))
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert!(err.to_string().starts_with("readlink "), "{err:#}");
+    }
+
+    /// Listing works without search permission. `stat` fails.
+    #[tokio::test]
+    async fn walk_surfaces_stat_error() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "base/f", b"x");
+        let _g = read_only_dir(&dir.path().join("base"));
+        let (tx, _rx) = mpsc::channel(8);
+        let root = dir.path().to_path_buf();
+        let err = tokio::task::spawn_blocking(move || walk_data_dir(&root, 1 << 20, tx))
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert!(err.to_string().starts_with("stat "), "{err:#}");
     }
 }

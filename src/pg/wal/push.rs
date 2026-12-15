@@ -48,7 +48,7 @@ pub async fn handle(settings: &Settings, storage: DynStorage, src_path: &Path) -
             .with_context(|| format!("content-compare {key}"))?;
         if matches {
             tracing::info!(
-                target = "wal_push",
+                target: "wal_push",
                 "{key} already archived with identical bytes; skipping upload"
             );
             maybe_record_delta(settings, &storage, src_path, &name).await;
@@ -58,13 +58,10 @@ pub async fn handle(settings: &Settings, storage: DynStorage, src_path: &Path) -
         bail!("WAL {key} already present with different bytes (prevent-wal-overwrite)");
     }
 
-    let meta = fs::metadata(src_path)
-        .await
-        .with_context(|| format!("stat {}", src_path.display()))?;
-    let size = meta.len();
     let file = fs::File::open(src_path)
         .await
         .with_context(|| format!("open {}", src_path.display()))?;
+    let size = file.metadata().await?.len();
     let reader: compression::AsyncReader = settings.throttle_disk(Box::pin(file));
 
     let compressed = compression::encode(method, reader, settings.compression_level);
@@ -85,7 +82,7 @@ pub async fn handle(settings: &Settings, storage: DynStorage, src_path: &Path) -
         .await
         .with_context(|| format!("put {key}"))?;
     tracing::info!(
-        target = "wal_push",
+        target: "wal_push",
         "uploaded {key} ({} bytes source)",
         size
     );
@@ -109,7 +106,7 @@ async fn maybe_record_delta(
     }
     if let Err(e) = wal_delta::record_segment(settings, storage, src_path, name).await {
         tracing::warn!(
-            target = "wal_push",
+            target: "wal_push",
             "delta recording for {name} failed: {e:#}"
         );
     }
@@ -167,11 +164,9 @@ async fn compare_existing(
 /// Errors are non-fatal: if the marker is missing or the directory isn't
 /// reachable (eg backup-sidecar deployment), the rename is silently skipped
 async fn promote_ready_to_done(src_path: &Path, name: &str) {
-    let Some(parent) = src_path.parent() else {
-        return;
-    };
-    let ready = parent.join("archive_status").join(format!("{name}.ready"));
-    let done = parent.join("archive_status").join(format!("{name}.done"));
+    let status = src_path.with_file_name("archive_status");
+    let ready = status.join(format!("{name}.ready"));
+    let done = status.join(format!("{name}.done"));
     match fs::rename(&ready, &done).await {
         Ok(()) => tracing::debug!(?ready, ?done, "promoted .ready to .done"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -180,5 +175,84 @@ async fn promote_ready_to_done(src_path: &Path, name: &str) {
         Err(e) => {
             tracing::warn!(?ready, error = %e, "failed to rename .ready to .done");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pg::backup::test_fixtures::{Op, fault_store, fs_store, put_bytes, trace_all};
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn push_error_arms() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(&dir.path().join("store"));
+        let settings = Settings {
+            compression: compression::Method::None,
+            ..Default::default()
+        };
+        let push = |storage: &DynStorage, path: PathBuf| {
+            let storage = storage.clone();
+            let settings = &settings;
+            async move { handle(settings, storage, &path).await }
+        };
+        let e = push(&s, "/".into()).await.unwrap_err();
+        assert!(e.to_string().contains("bad wal path"), "{e}");
+        let e = push(&s, dir.path().join("000000010000000000000001")).await;
+        assert!(e.unwrap_err().to_string().starts_with("open"));
+
+        let seg = dir.path().join("000000010000000000000002");
+        fs::write(&seg, b"seg").await.unwrap();
+        let refuse_put = fault_store(s.clone(), |op, _| op == Op::Put);
+        let e = push(&refuse_put, seg).await.unwrap_err();
+        assert!(e.to_string().starts_with("put wal_005"), "{e}");
+
+        // archived history whose remote copy can't be read, or local copy is gone
+        put_bytes(&s, "wal_005/00000002.history", b"tli".to_vec()).await;
+        let refuse_get = fault_store(s.clone(), |op, _| op == Op::Get);
+        let history = dir.path().join("00000002.history");
+        fs::write(&history, b"tli").await.unwrap();
+        let e = push(&refuse_get, history).await.unwrap_err();
+        assert!(e.to_string().starts_with("content-compare"), "{e}");
+        let gone = dir.path().join("gone/00000002.history");
+        let e = push(&s, gone).await.unwrap_err();
+        assert!(format!("{e:#}").contains("for compare"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn best_effort_bookkeeping_failures_are_logged() {
+        trace_all();
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(&dir.path().join("store"));
+        let pg_wal = dir.path().join("pg_wal");
+        let name = "000000010000000000000003";
+        // .done blocked by a non-empty dir; walg_data blocked by a file
+        fs::create_dir_all(pg_wal.join(format!("archive_status/{name}.done/x")))
+            .await
+            .unwrap();
+        fs::write(pg_wal.join(format!("archive_status/{name}.ready")), b"")
+            .await
+            .unwrap();
+        fs::write(pg_wal.join("walg_data"), b"").await.unwrap();
+        fs::write(pg_wal.join(name), b"seg").await.unwrap();
+        let settings = Settings {
+            use_wal_delta: true,
+            ..Default::default()
+        };
+        handle(&settings, s, &pg_wal.join(name)).await.unwrap();
+        assert!(pg_wal.join(format!("archive_status/{name}.ready")).exists());
+    }
+
+    #[tokio::test]
+    async fn identical_rearchive_skips_upload() {
+        trace_all();
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(&dir.path().join("store"));
+        let history = dir.path().join("00000003.history");
+        fs::write(&history, b"tli").await.unwrap();
+        let settings = Settings::default();
+        handle(&settings, s.clone(), &history).await.unwrap();
+        handle(&settings, s, &history).await.unwrap();
     }
 }

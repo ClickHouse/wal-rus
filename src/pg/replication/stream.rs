@@ -164,14 +164,10 @@ mod tests {
         p.extend_from_slice(&0x200u64.to_be_bytes());
         p.extend_from_slice(&0i64.to_be_bytes());
         p.extend_from_slice(b"hello");
-        match decode_frame(&p).unwrap() {
-            Frame::Wal(w) => {
-                assert_eq!(w.start_lsn, 0x100);
-                assert_eq!(w.server_wal_end, 0x200);
-                assert_eq!(w.data, b"hello");
-            }
-            _ => panic!("expected WAL frame"),
-        }
+        assert!(matches!(
+            decode_frame(&p).unwrap(),
+            Frame::Wal(w) if w.start_lsn == 0x100 && w.server_wal_end == 0x200 && w.data == b"hello"
+        ));
     }
 
     #[test]
@@ -181,13 +177,10 @@ mod tests {
         p.extend_from_slice(&0x300u64.to_be_bytes());
         p.extend_from_slice(&12345i64.to_be_bytes());
         p.push(1);
-        match decode_frame(&p).unwrap() {
-            Frame::Keepalive(k) => {
-                assert!(k.reply_requested);
-                assert_eq!(k.server_wal_end, 0x300);
-            }
-            _ => panic!("expected keepalive"),
-        }
+        assert!(matches!(
+            decode_frame(&p).unwrap(),
+            Frame::Keepalive(k) if k.reply_requested && k.server_wal_end == 0x300
+        ));
     }
 
     #[test]

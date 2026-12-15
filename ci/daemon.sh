@@ -30,7 +30,8 @@ done
 [ -n "$WAL" ] || { echo "no WAL segment found"; exit 1; }
 
 SOCKET="$WORKROOT/wal-daemon.sock"
-walrus daemon --socket "$SOCKET" >"$WORKROOT/daemon.log" 2>&1 &
+# Run the binary directly so the exit trap signals the daemon.
+"$WALRUS_BIN" daemon --socket "$SOCKET" >"$WORKROOT/daemon.log" 2>&1 &
 DAEMON_PID=$!
 trap 'kill $DAEMON_PID 2>/dev/null || true; cleanup' EXIT
 

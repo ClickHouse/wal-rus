@@ -160,7 +160,8 @@ impl SegmentAccumulator {
             lsn += chunk_len as u64;
             data = &data[chunk_len..];
             if cur.bytes_written == self.seg_size {
-                self.rotate_and_spawn().await?;
+                let full = self.current.take().expect("current segment just written");
+                self.rotate_and_spawn(full).await?;
             }
         }
         self.received_lsn = self.received_lsn.max(lsn);
@@ -168,22 +169,23 @@ impl SegmentAccumulator {
     }
 
     async fn ensure_current(&mut self, lsn: u64) -> Result<()> {
-        if let Some(cur) = self.current.as_ref() {
+        if let Some(cur) = self.current.take() {
             let seg_start = cur.name.start_lsn(self.seg_size);
             if lsn >= seg_start && lsn < seg_start + self.seg_size {
+                self.current = Some(cur);
                 return Ok(());
             }
             // Boundary crossing on a partial segment is unusual but possible
             // (eg WAL switch midway); push what we have (zero-padded to
             // seg_size by the pre-extend), then open the new one
             tracing::warn!(
-                target = "wal_receive",
+                target: "wal_receive",
                 "rotating partial segment {} ({} bytes written, target {})",
                 cur.name.format(),
                 cur.bytes_written,
                 self.seg_size
             );
-            self.rotate_and_spawn().await?;
+            self.rotate_and_spawn(cur).await?;
         }
         let seg = self.segment_for_lsn(lsn);
         let path = self.archive_dir.join(format!("{}.partial", seg.format()));
@@ -196,7 +198,6 @@ impl SegmentAccumulator {
             .with_context(|| format!("open {}", path.display()))?;
         // pre-extend to seg_size so partial-tail writes leave a zero pad
         file.set_len(self.seg_size).await?;
-        // rotate_and_spawn above took any previous segment
         self.current = Some(CurrentSegment {
             name: seg,
             file,
@@ -206,14 +207,9 @@ impl SegmentAccumulator {
         Ok(())
     }
 
-    /// Close out current segment & spawn its upload. Permit acquisition is
-    /// the backpressure point: blocks only once `upload_concurrency` uploads
-    /// are already in flight, so bursty WAL against a slow store stalls the
-    /// stream N segments deep instead of on every rotation
-    async fn rotate_and_spawn(&mut self) -> Result<()> {
-        let Some(cur) = self.current.take() else {
-            return Ok(());
-        };
+    /// Finish the segment and start its upload. Wait only if all upload
+    /// slots are busy, so a slow store can lag by several segments.
+    async fn rotate_and_spawn(&mut self, cur: CurrentSegment) -> Result<()> {
         let CurrentSegment {
             name,
             mut file,
@@ -232,7 +228,7 @@ impl SegmentAccumulator {
             .with_context(|| format!("rename {} -> {}", partial.display(), path.display()))?;
         let start = name.start_lsn(self.seg_size);
         tracing::info!(
-            target = "wal_receive",
+            target: "wal_receive",
             "segment {} complete, archiving",
             name.format()
         );
@@ -288,7 +284,7 @@ impl SegmentAccumulator {
         drop(file);
         let start = name.start_lsn(self.seg_size);
         tracing::info!(
-            target = "wal_receive",
+            target: "wal_receive",
             "timeline switch: archiving partial {}",
             name.format()
         );
@@ -332,7 +328,7 @@ impl SegmentAccumulator {
         // Already named <seg>.partial while streaming; leave it local and never
         // upload it (pg_receivewal). Restart re-requests from the server-held LSN
         tracing::info!(
-            target = "wal_receive",
+            target: "wal_receive",
             "wrote partial segment {} ({} bytes of {})",
             name.format(),
             bytes_written,
@@ -371,8 +367,29 @@ pub async fn handle(
     cfg: PgConfig,
     slot_name: Option<String>,
 ) -> Result<()> {
+    receive(
+        settings,
+        storage,
+        archive_dir,
+        cfg,
+        slot_name,
+        shutdown_signal(),
+    )
+    .await
+}
+
+/// Stream until `shutdown` resolves, then drain uploads and keep the in-progress
+/// partial locally
+async fn receive(
+    settings: &Settings,
+    storage: DynStorage,
+    archive_dir: &Path,
+    cfg: PgConfig,
+    slot_name: Option<String>,
+    shutdown: impl Future<Output = Result<()>>,
+) -> Result<()> {
     tracing::info!(
-        target = "wal_receive",
+        target: "wal_receive",
         "connecting to {}:{} as {}",
         cfg.host,
         cfg.port,
@@ -382,7 +399,7 @@ pub async fn handle(
     let seg_size = query_wal_segment_size(&mut conn).await?;
     segment::set_wal_segment_size(seg_size);
     tracing::info!(
-        target = "wal_receive",
+        target: "wal_receive",
         "wal_segment_size={seg_size} slot={}",
         slot_name.as_deref().unwrap_or("<none>")
     );
@@ -408,7 +425,7 @@ pub async fn handle(
             let slot = query_slot_info(&mut conn, name).await?;
             if !slot.exists {
                 conn.create_physical_replication_slot(name).await?;
-                tracing::info!(target = "wal_receive", "created replication slot {name}");
+                tracing::info!(target: "wal_receive", "created replication slot {name}");
             }
             slot.restart_lsn.map_or(xlogpos, NonZeroU64::get)
         }
@@ -427,7 +444,7 @@ pub async fn handle(
     .await?;
     let mut next_start = align(start_lsn, seg_size);
     tracing::info!(
-        target = "wal_receive",
+        target: "wal_receive",
         "system={sysid} sys_timeline={sys_timeline} start_lsn={} timeline={timeline} (aligned={})",
         format_pg_lsn(start_lsn),
         format_pg_lsn(next_start),
@@ -442,8 +459,7 @@ pub async fn handle(
         next_start,
     )
     .await?;
-    let mut last_status = std::time::Instant::now();
-    let shutdown = shutdown_signal();
+    let mut last_status = tokio::time::Instant::now();
     tokio::pin!(shutdown);
 
     // One iteration per timeline; CopyDone advances to the next
@@ -455,13 +471,14 @@ pub async fn handle(
             // pings every 10s) and, with a slot, advances its restart_lsn
             if last_status.elapsed() >= STATUS_UPDATE_INTERVAL {
                 send_status(&mut conn, &acc).await?;
-                last_status = std::time::Instant::now();
+                last_status = tokio::time::Instant::now();
             }
 
             let msg = tokio::select! {
                 biased;
-                _ = &mut shutdown => {
-                    tracing::info!(target = "wal_receive", "shutdown signal received, flushing");
+                r = &mut shutdown => {
+                    r?;
+                    tracing::info!(target: "wal_receive", "shutdown requested, finishing WAL uploads");
                     acc.drain_uploads().await?;
                     acc.finalize_partial().await?;
                     return Ok(());
@@ -486,7 +503,7 @@ pub async fn handle(
                         Frame::Keepalive(k) => {
                             if k.reply_requested {
                                 send_status(&mut conn, &acc).await?;
-                                last_status = std::time::Instant::now();
+                                last_status = tokio::time::Instant::now();
                             }
                         }
                     }
@@ -495,12 +512,12 @@ pub async fn handle(
                 // and upload the next timeline's history, then restart on it
                 Message::CopyDone => break,
                 Message::ErrorResponse(e) => bail!("wal-receive: {}", error_message(&e)),
-                m => tracing::debug!(target = "wal_receive", "ignoring {}", message_kind(&m)),
+                m => tracing::debug!(target: "wal_receive", "ignoring {}", message_kind(&m)),
             }
         }
 
         tracing::info!(
-            target = "wal_receive",
+            target: "wal_receive",
             "server closed CopyOut (timeline switch)"
         );
         conn.end_copy().await?;
@@ -516,14 +533,14 @@ pub async fn handle(
                 upload_history(settings, &storage, archive_dir, &fname, &content).await?;
             }
             None => tracing::warn!(
-                target = "wal_receive",
+                target: "wal_receive",
                 "no history file for timeline {timeline}"
             ),
         }
         next_start = align(restart, seg_size);
         acc.reset_for_timeline(timeline, next_start);
         tracing::info!(
-            target = "wal_receive",
+            target: "wal_receive",
             "switched to timeline {timeline}, restarting at {}",
             format_pg_lsn(next_start),
         );
@@ -732,7 +749,7 @@ async fn repush_leftover_segments(
     // archive in LSN order, matching the streaming push sequence
     leftovers.sort_by_key(|(seg, _)| *seg);
     tracing::info!(
-        target = "wal_receive",
+        target: "wal_receive",
         "re-pushing {} leftover segment(s) from {}",
         leftovers.len(),
         archive_dir.display()
@@ -755,14 +772,14 @@ async fn shutdown_signal() -> Result<()> {
         let mut sigint = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
         let mut sigterm = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
         tokio::select! {
-            _ = sigint.recv() => tracing::debug!(target = "wal_receive", "SIGINT"),
-            _ = sigterm.recv() => tracing::debug!(target = "wal_receive", "SIGTERM"),
+            _ = sigint.recv() => tracing::debug!(target: "wal_receive", "SIGINT"),
+            _ = sigterm.recv() => tracing::debug!(target: "wal_receive", "SIGTERM"),
         }
     }
     #[cfg(not(unix))]
     {
         tokio::signal::ctrl_c().await.context("ctrl_c handler")?;
-        tracing::debug!(target = "wal_receive", "ctrl-c");
+        tracing::debug!(target: "wal_receive", "ctrl-c");
     }
     Ok(())
 }
@@ -878,6 +895,7 @@ mod tests {
 
     #[tokio::test]
     async fn partial_boundary_crossing_archives_segment() {
+        test_peer::trace_all();
         let dir = tempfile::tempdir().unwrap();
         let seg_size = 16u64;
         let mut acc = test_acc(dir.path(), seg_size).await;
@@ -961,6 +979,25 @@ mod tests {
         );
     }
 
+    /// Readable but unsearchable dir lists names yet fails stat, needs non-root
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_repush_surfaces_stat_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let archive_dir = dir.path().join("archive");
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        let store = dir.path().join("store");
+        let storage: DynStorage = Arc::new(crate::storage::fs::FsStorage::new(&store).unwrap());
+        std::fs::write(archive_dir.join("000000010000000000000007"), b"").unwrap();
+        let perms = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&archive_dir, perms(0o444)).unwrap();
+        let res =
+            repush_leftover_segments(&test_settings(&store), &storage, &archive_dir, 16).await;
+        std::fs::set_permissions(&archive_dir, perms(0o755)).unwrap();
+        assert!(res.unwrap_err().to_string().starts_with("stat "));
+    }
+
     #[test]
     fn parses_reported_wal_segment_size() {
         assert_eq!(parse_wal_segment_size("1MB"), Some(1 << 20));
@@ -995,6 +1032,11 @@ mod tests {
         assert_eq!(lsn_to_timeline(content, at("0/6000000"), 3), 3);
         // no history rows -> file timeline
         assert_eq!(lsn_to_timeline(b"", 0x9999, 5), 5);
+        // comments and junk rows are skipped
+        assert_eq!(
+            lsn_to_timeline(b"# note\nx\t0/1\n1\t0/3000000\n", 0x10, 2),
+            1
+        );
     }
 
     #[tokio::test]
@@ -1109,5 +1151,389 @@ mod tests {
         acc.drain_uploads().await.unwrap();
         let tli2 = acc.segment_for_lsn(0).format();
         assert!(tli2.starts_with("00000002"), "segment named on timeline 2");
+    }
+
+    #[tokio::test]
+    async fn accumulator_io_failures_surface() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let store = dir.path().join("store");
+        let storage: DynStorage = Arc::new(crate::storage::fs::FsStorage::new(&store).unwrap());
+        let settings = test_settings(&store);
+        let under_file = file.join("archive");
+
+        let err = SegmentAccumulator::new(
+            1,
+            under_file.clone(),
+            16,
+            settings.clone(),
+            storage.clone(),
+            0,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(format!("{err:#}").contains("create_dir_all"), "{err:#}");
+        let err = repush_leftover_segments(&settings, &storage, &under_file, 16)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("scan"), "{err:#}");
+        let err = upload_history(&settings, &storage, &under_file, "00000002.history", b"")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("create_dir_all"), "{err:#}");
+        let err = upload_history(&settings, &storage, dir.path(), "no/such.history", b"")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("stage"), "{err:#}");
+
+        // archive dir gone before the first segment opens
+        let gone = dir.path().join("gone");
+        let mut acc =
+            SegmentAccumulator::new(1, gone.clone(), 16, settings.clone(), storage.clone(), 0)
+                .await
+                .unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        let err = acc.write(0, &[1]).await.unwrap_err();
+        assert!(format!("{err:#}").contains("open"), "{err:#}");
+
+        // partial unlinked under the writer: completing it can't publish
+        let mut acc = test_acc(&dir.path().join("unlinked"), 16).await;
+        acc.write(0, &[1; 4]).await.unwrap();
+        std::fs::remove_file(&acc.current.as_ref().unwrap().path).unwrap();
+        let err = acc.write(4, &[1; 12]).await.unwrap_err();
+        assert!(format!("{err:#}").contains("rename"), "{err:#}");
+
+        // nothing in flight: no partial to ship on a switch
+        assert_eq!(acc.upload_partial_on_switch().await.unwrap(), None);
+    }
+
+    /// Every push fails once the store root is replaced by a file
+    #[tokio::test]
+    async fn push_failures_surface() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut acc = test_acc(dir.path(), 16).await;
+        let store = dir.path().join("store");
+        std::fs::remove_dir_all(&store).unwrap();
+        std::fs::write(&store, b"").unwrap();
+
+        let err = upload_history(
+            &acc.settings,
+            &acc.storage,
+            dir.path(),
+            "00000002.history",
+            b"",
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("archive history"), "{err:#}");
+
+        acc.write(0, &[1; 16]).await.unwrap();
+        let err = acc.drain_uploads().await.unwrap_err();
+        assert!(format!("{err:#}").contains("archive "), "{err:#}");
+        let leftover = acc.segment_for_lsn(0).format();
+        let err = repush_leftover_segments(&acc.settings, &acc.storage, dir.path(), 16)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("re-push leftover {leftover}")),
+            "{err:#}"
+        );
+
+        acc.write(16, &[1; 4]).await.unwrap();
+        let err = acc.upload_partial_on_switch().await.unwrap_err();
+        assert!(format!("{err:#}").contains("archive partial"), "{err:#}");
+    }
+
+    #[test]
+    fn slot_name_reads_walg_slotname() {
+        let dir = tempfile::tempdir().unwrap();
+        let vars = |body: &str| {
+            let path = dir.path().join("walg.env");
+            std::fs::write(&path, body).unwrap();
+            crate::config::Vars::load(&path).unwrap()
+        };
+        assert_eq!(
+            slot_name(&vars("WALG_SLOTNAME=walrus_1\n"))
+                .unwrap()
+                .as_deref(),
+            Some("walrus_1")
+        );
+        assert_eq!(slot_name(&vars("WALG_SLOTNAME=\n")).unwrap(), None);
+        assert!(slot_name(&vars("WALG_SLOTNAME=Bad\n")).is_err());
+    }
+
+    // ── receive against a scripted walsender ────────────────────────────────
+
+    use crate::pg::replication::server::decode_standby_status;
+    use crate::pg::replication::test_peer::{self, Peer};
+    use crate::pg::replication::tls::{SslMode, TlsParams};
+    use crate::pg::replication::{encode_keepalive_frame, encode_wal_data_frame};
+    use tokio::net::UnixStream;
+
+    const SEG: u64 = 16 << 20;
+
+    type Backend = Peer<UnixStream>;
+
+    /// Run `receive` in `dir` against `script` playing the server; the script
+    /// stops the receiver through the sender it is handed
+    async fn run_receive<F, Fut>(dir: &Path, slot: Option<&str>, script: F) -> Result<()>
+    where
+        F: FnOnce(Backend, tokio::sync::oneshot::Sender<Result<()>>) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let listener = tokio::net::UnixListener::bind(dir.join(".s.PGSQL.5432")).unwrap();
+        let cfg = PgConfig {
+            host: dir.to_str().unwrap().into(),
+            port: 5432,
+            user: "u".into(),
+            password: None,
+            database: "u".into(),
+            application_name: "walrus-receive-test".into(),
+            sslmode: SslMode::Disable,
+            tls: TlsParams::default(),
+            tls_server_name: None,
+        };
+        let store = dir.join("store");
+        let storage: DynStorage = Arc::new(crate::storage::fs::FsStorage::new(&store).unwrap());
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let shutdown = async {
+            match stopped.await {
+                Ok(r) => r,
+                Err(_) => std::future::pending().await,
+            }
+        };
+        let server = async {
+            let (sock, _) = listener.accept().await.unwrap();
+            script(Peer::new(sock), stop).await;
+        };
+        let archive = dir.join("archive");
+        let settings = test_settings(&store);
+        let slot = slot.map(str::to_string);
+        let receiver = receive(&settings, storage, &archive, cfg, slot, shutdown);
+        let (res, ()) = tokio::join!(receiver, server);
+        res
+    }
+
+    /// Startup, `SHOW wal_segment_size` and `IDENTIFY_SYSTEM` at `timeline`/`xlogpos`
+    async fn open(peer: &mut Backend, timeline: u32, xlogpos: u64) {
+        peer.startup(&[("server_version", "16.3")]).await;
+        assert_eq!(peer.query().await, "SHOW wal_segment_size");
+        peer.reply_rows(&["wal_segment_size"], &[&[Some("16MB")]])
+            .await;
+        assert_eq!(peer.query().await, "IDENTIFY_SYSTEM");
+        let (tli, pos) = (timeline.to_string(), format_pg_lsn(xlogpos).to_string());
+        let fields = ["systemid", "timeline", "xlogpos", "dbname"];
+        peer.reply_rows(
+            &fields,
+            &[&[Some("7"), Some(tli.as_str()), Some(pos.as_str()), None]],
+        )
+        .await;
+    }
+
+    async fn expect_start(peer: &mut Backend, want: &str) {
+        assert_eq!(peer.query().await, want);
+        test_peer::copy_both_response(&mut peer.tx);
+        peer.flush().await;
+    }
+
+    async fn send_wal(peer: &mut Backend, start: u64, data: &[u8]) {
+        let frame = encode_wal_data_frame(start, start + data.len() as u64, data);
+        test_peer::copy_data(&mut peer.tx, &frame);
+        peer.flush().await;
+    }
+
+    /// Ask for status until the client reports `pred` over (write, flush)
+    async fn await_status(peer: &mut Backend, pred: impl Fn(u64, u64) -> bool) {
+        loop {
+            test_peer::copy_data(&mut peer.tx, &encode_keepalive_frame(0, true));
+            peer.flush().await;
+            let (tag, body) = peer.read().await;
+            assert_eq!(tag, b'd');
+            let st = decode_standby_status(&body).unwrap();
+            if pred(st.write_lsn, st.flush_lsn) {
+                return;
+            }
+        }
+    }
+
+    /// Slot created on first run, history resolved, a segment completes, a
+    /// timeline switch ships the partial, shutdown keeps the new partial local
+    #[tokio::test(flavor = "current_thread")]
+    async fn receive_streams_across_timeline_switch_then_stops() {
+        test_peer::trace_all();
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        std::fs::create_dir_all(&archive).unwrap();
+        let leftover = SegmentName::from_lsn(1, 5 * SEG, SEG).format();
+        std::fs::write(archive.join(&leftover), vec![0; SEG as usize]).unwrap();
+
+        let res = run_receive(dir.path(), Some("s"), |mut peer, stop| async move {
+            open(&mut peer, 2, 2 * SEG - 8).await;
+            assert_eq!(peer.query().await, "READ_REPLICATION_SLOT \"s\"");
+            let fields = ["slot_type", "restart_lsn", "restart_tli"];
+            peer.reply_rows(&fields, &[&[None, None, None]]).await;
+            assert_eq!(peer.query().await, "CREATE_REPLICATION_SLOT \"s\" PHYSICAL");
+            let fields = [
+                "slot_name",
+                "consistent_point",
+                "snapshot_name",
+                "output_plugin",
+            ];
+            peer.reply_rows(&fields, &[&[Some("s"), Some("0/0"), None, None]])
+                .await;
+            assert_eq!(peer.query().await, "TIMELINE_HISTORY 2");
+            let history = [Some("00000002.history"), Some("1\t0/1000000\tx\n")];
+            peer.reply_rows(&["filename", "content"], &[&history]).await;
+
+            expect_start(
+                &mut peer,
+                "START_REPLICATION SLOT \"s\" PHYSICAL 0/1000000 TIMELINE 2",
+            )
+            .await;
+            send_wal(&mut peer, 2 * SEG - 4, &[0xAB; 4]).await;
+            send_wal(&mut peer, 2 * SEG, &[0xCD; 4]).await;
+            test_peer::copy_data(&mut peer.tx, &encode_keepalive_frame(0, false));
+            // flush catches up once the completed segment's upload is reaped
+            await_status(&mut peer, |w, f| w == 2 * SEG + 4 && f == 2 * SEG).await;
+            test_peer::command_complete(&mut peer.tx, "ignored");
+            test_peer::copy_done(&mut peer.tx);
+            peer.flush().await;
+            assert_eq!(peer.read().await.0, b'c');
+            peer.reply_rows(
+                &["next_tli", "next_tli_startpos"],
+                &[&[Some("3"), Some("0/2000000")]],
+            )
+            .await;
+            assert_eq!(peer.query().await, "TIMELINE_HISTORY 3");
+            peer.reply_error("58P01", "could not open file").await;
+
+            expect_start(
+                &mut peer,
+                "START_REPLICATION SLOT \"s\" PHYSICAL 0/2000000 TIMELINE 3",
+            )
+            .await;
+            send_wal(&mut peer, 2 * SEG, &[0xEF; 4]).await;
+            await_status(&mut peer, |w, _| w == 2 * SEG + 4).await;
+            stop.send(Ok(())).unwrap();
+        })
+        .await;
+        res.unwrap();
+
+        let wal = dir.path().join("store").join(crate::pg::WAL_FOLDER);
+        let seg = |tli, lsn| SegmentName::from_lsn(tli, lsn, SEG).format();
+        for name in [
+            leftover,
+            seg(2, SEG),
+            format!("{}.partial", seg(2, 2 * SEG)),
+            "00000002.history".into(),
+        ] {
+            assert!(wal.join(&name).exists(), "{name} not archived");
+        }
+        let kept = archive.join(format!("{}.partial", seg(3, 2 * SEG)));
+        assert_eq!(
+            std::fs::read(kept).unwrap()[..4],
+            [0xEF; 4],
+            "partial kept locally"
+        );
+    }
+
+    /// Quiet stream still gets a standby status every interval
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn quiet_stream_sends_periodic_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let res = run_receive(dir.path(), None, |mut peer, stop| async move {
+            open(&mut peer, 1, SEG + 8).await;
+            expect_start(&mut peer, "START_REPLICATION 0/1000000 TIMELINE 1").await;
+            let (tag, body) = peer.read().await;
+            assert_eq!(tag, b'd');
+            let st = decode_standby_status(&body).unwrap();
+            assert_eq!((st.write_lsn, st.flush_lsn), (SEG, SEG));
+            stop.send(Ok(())).unwrap();
+        })
+        .await;
+        res.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_signal_failure_surfaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let res = run_receive(dir.path(), None, |mut peer, stop| async move {
+            open(&mut peer, 1, SEG + 8).await;
+            expect_start(&mut peer, "START_REPLICATION 0/1000000 TIMELINE 1").await;
+            stop.send(Err(anyhow!("install SIGTERM handler"))).unwrap();
+        })
+        .await;
+        assert!(res.unwrap_err().to_string().contains("SIGTERM"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn receive_resumes_existing_slot_and_surfaces_errors() {
+        test_peer::trace_all();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("archive")).unwrap();
+        let res = run_receive(dir.path(), Some("s"), |mut peer, _stop| async move {
+            open(&mut peer, 2, 3 * SEG).await;
+            peer.query().await;
+            let fields = ["slot_type", "restart_lsn", "restart_tli"];
+            peer.reply_rows(
+                &fields,
+                &[&[Some("physical"), Some("0/1000010"), Some("2")]],
+            )
+            .await;
+            assert_eq!(peer.query().await, "TIMELINE_HISTORY 2");
+            peer.reply_error("58P01", "could not open file").await;
+            expect_start(
+                &mut peer,
+                "START_REPLICATION SLOT \"s\" PHYSICAL 0/1000000 TIMELINE 2",
+            )
+            .await;
+            // switch before any WAL: restart where the stream began
+            test_peer::copy_done(&mut peer.tx);
+            peer.flush().await;
+            assert_eq!(peer.read().await.0, b'c');
+            test_peer::ready(&mut peer.tx);
+            peer.flush().await;
+            assert_eq!(peer.query().await, "TIMELINE_HISTORY 3");
+            let history = [Some("00000003.history"), Some("2\t0/1000000\tx\n")];
+            peer.reply_rows(&["filename", "content"], &[&history]).await;
+            expect_start(
+                &mut peer,
+                "START_REPLICATION SLOT \"s\" PHYSICAL 0/1000000 TIMELINE 3",
+            )
+            .await;
+            peer.reply_error("XX000", "walsender died").await;
+        })
+        .await;
+        assert_eq!(
+            format!("{:#}", res.unwrap_err()),
+            "wal-receive: ERROR XX000: walsender died"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let res = run_receive(dir.path(), Some("s"), |mut peer, _stop| async move {
+            open(&mut peer, 1, SEG).await;
+            peer.query().await;
+            let fields = ["slot_type", "restart_lsn", "restart_tli"];
+            peer.reply_rows(&fields, &[&[Some("logical"), None, None]])
+                .await;
+        })
+        .await;
+        let err = format!("{:#}", res.unwrap_err());
+        assert!(
+            err.contains("unexpected READ_REPLICATION_SLOT result for s"),
+            "{err}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let res = run_receive(dir.path(), None, |mut peer, _stop| async move {
+            peer.startup(&[("server_version", "16.3")]).await;
+            peer.query().await;
+            peer.reply_rows(&["wal_segment_size"], &[]).await;
+        })
+        .await;
+        let err = format!("{:#}", res.unwrap_err());
+        assert!(err.contains("did not report wal_segment_size"), "{err}");
     }
 }

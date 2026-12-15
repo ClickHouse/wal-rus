@@ -620,12 +620,10 @@ impl Cli {
             } => {
                 let s = Settings::resolve(&vars, config_path.clone())?;
                 let storage = s.build_storage()?;
+                // clap rejects name alongside --target-user-data
                 let resolved = match (name, target_user_data) {
-                    (Some(n), None) => n,
+                    (Some(n), _) => n,
                     (None, Some(ud)) => backup::show::resolve_by_user_data(&storage, &ud).await?,
-                    (Some(_), Some(_)) => {
-                        anyhow::bail!("specify backup name OR --target-user-data, not both")
-                    }
                     (None, None) => {
                         anyhow::bail!("backup name or --target-user-data required")
                     }
@@ -815,7 +813,6 @@ impl Cli {
                             force,
                             !no_encrypt,
                             !no_compress,
-                            read_stdin,
                         )
                         .await
                     }
@@ -830,6 +827,7 @@ impl Cli {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use std::path::Path;
 
     #[test]
     fn clap_definition_is_valid() {
@@ -848,27 +846,19 @@ mod tests {
     #[test]
     fn backup_push_accepts_positional_pgdata() {
         let cli = Cli::parse_from(["walrus", "backup-push", "/dat/18/data", "--full"]);
-        match cli.cmd {
-            Cmd::BackupPush { pgdata, full, .. } => {
-                assert_eq!(pgdata, Some(PathBuf::from("/dat/18/data")));
-                assert!(full);
-            }
-            _ => panic!("expected backup-push"),
-        }
+        assert!(matches!(
+            cli.cmd,
+            Cmd::BackupPush { pgdata: Some(p), full: true, .. } if p == Path::new("/dat/18/data")
+        ));
     }
 
     #[cfg(feature = "backup")]
     #[test]
     fn backup_push_accepts_walg_verify_flag() {
-        let cli = Cli::parse_from(["walrus", "backup-push", "/dat/18/data", "--verify"]);
-        match cli.cmd {
-            Cmd::BackupPush { verify, .. } => assert!(verify),
-            _ => panic!("expected backup-push"),
+        for flag in ["--verify", "-v"] {
+            let cli = Cli::parse_from(["walrus", "backup-push", "/d", flag]);
+            assert!(matches!(cli.cmd, Cmd::BackupPush { verify: true, .. }));
         }
-        assert!(matches!(
-            Cli::parse_from(["walrus", "backup-push", "/d", "-v"]).cmd,
-            Cmd::BackupPush { verify: true, .. }
-        ));
     }
 
     #[test]
@@ -878,277 +868,164 @@ mod tests {
         assert!(matches!(cli.cmd, Cmd::WalPush { .. }));
     }
 
+    fn st(args: &[&str]) -> Cmd {
+        Cli::parse_from(["walrus", "st"].iter().chain(args)).cmd
+    }
+
     #[test]
     fn st_check_read_parses_optional_names() {
-        match Cli::parse_from(["walrus", "st", "check", "read"]).cmd {
-            Cmd::St {
-                op:
-                    StOp::Check {
-                        op: StCheckOp::Read { names },
-                    },
-                ..
-            } => assert!(names.is_empty()),
-            _ => panic!("expected st check read"),
-        }
-        match Cli::parse_from(["walrus", "st", "check", "read", "a", "b"]).cmd {
-            Cmd::St {
-                op:
-                    StOp::Check {
-                        op: StCheckOp::Read { names },
-                    },
-                ..
-            } => assert_eq!(names, ["a", "b"]),
-            _ => panic!("expected st check read"),
-        }
+        assert!(matches!(
+            st(&["check", "read"]),
+            Cmd::St { op: StOp::Check { op: StCheckOp::Read { names } }, .. }
+                if names.is_empty()
+        ));
+        assert!(matches!(
+            st(&["check", "read", "a", "b"]),
+            Cmd::St { op: StOp::Check { op: StCheckOp::Read { names } }, .. }
+                if names == ["a", "b"]
+        ));
     }
 
     #[test]
     fn st_cat_parses_decrypt_decompress() {
-        match Cli::parse_from(["walrus", "st", "cat", "foo"]).cmd {
+        assert!(matches!(
+            st(&["cat", "foo"]),
+            Cmd::St { op: StOp::Cat { path, decrypt: false, decompress: false }, .. }
+                if path == "foo"
+        ));
+        assert!(matches!(
+            st(&["cat", "foo", "--decrypt", "--decompress"]),
             Cmd::St {
-                op:
-                    StOp::Cat {
-                        path,
-                        decrypt,
-                        decompress,
-                    },
+                op: StOp::Cat {
+                    decrypt: true,
+                    decompress: true,
+                    ..
+                },
                 ..
-            } => {
-                assert_eq!(path, "foo");
-                assert!(!decrypt);
-                assert!(!decompress);
             }
-            _ => panic!("expected st cat"),
-        }
-        match Cli::parse_from(["walrus", "st", "cat", "foo", "--decrypt", "--decompress"]).cmd {
-            Cmd::St {
-                op:
-                    StOp::Cat {
-                        decrypt,
-                        decompress,
-                        ..
-                    },
-                ..
-            } => {
-                assert!(decrypt);
-                assert!(decompress);
-            }
-            _ => panic!("expected st cat"),
-        }
+        ));
     }
 
     #[test]
     fn st_get_parses_paths_and_flags() {
-        match Cli::parse_from(["walrus", "st", "get", "a", "b"]).cmd {
+        assert!(matches!(
+            st(&["get", "a", "b"]),
             Cmd::St {
-                op:
-                    StOp::Get {
-                        path,
-                        dst,
-                        no_decrypt,
-                        no_decompress,
-                    },
+                op: StOp::Get { path, dst, no_decrypt: false, no_decompress: false },
                 ..
-            } => {
-                assert_eq!(path, "a");
-                assert_eq!(dst, "b");
-                assert!(!no_decrypt);
-                assert!(!no_decompress);
-            }
-            _ => panic!("expected st get"),
-        }
-        match Cli::parse_from([
-            "walrus",
-            "st",
-            "get",
-            "a",
-            "b",
-            "--no-decrypt",
-            "--no-decompress",
-        ])
-        .cmd
-        {
+            } if path == "a" && dst == "b"
+        ));
+        assert!(matches!(
+            st(&["get", "a", "b", "--no-decrypt", "--no-decompress"]),
             Cmd::St {
-                op:
-                    StOp::Get {
-                        no_decrypt,
-                        no_decompress,
-                        ..
-                    },
+                op: StOp::Get {
+                    no_decrypt: true,
+                    no_decompress: true,
+                    ..
+                },
                 ..
-            } => {
-                assert!(no_decrypt);
-                assert!(no_decompress);
             }
-            _ => panic!("expected st get"),
-        }
+        ));
     }
 
     #[test]
     fn st_put_parses_force_and_read_stdin() {
-        match Cli::parse_from(["walrus", "st", "put", "f", "--force"]).cmd {
+        assert!(matches!(
+            st(&["put", "f", "--force"]),
             Cmd::St {
                 op:
                     StOp::Put {
-                        local_path,
-                        dst,
-                        force,
-                        read_stdin,
-                        ..
+                        local_path: Some(lp), dst: None, force: true, read_stdin: false, ..
                     },
                 ..
-            } => {
-                assert_eq!(local_path.as_deref(), Some("f"));
-                assert_eq!(dst, None);
-                assert!(force);
-                assert!(!read_stdin);
-            }
-            _ => panic!("expected st put"),
-        }
-        match Cli::parse_from(["walrus", "st", "put", "dst", "--read-stdin"]).cmd {
+            } if lp == "f"
+        ));
+        assert!(matches!(
+            st(&["put", "dst", "--read-stdin"]),
             Cmd::St {
-                op:
-                    StOp::Put {
-                        local_path,
-                        dst,
-                        read_stdin,
-                        ..
-                    },
+                op: StOp::Put { local_path: Some(lp), dst: None, read_stdin: true, .. },
                 ..
-            } => {
-                assert_eq!(local_path.as_deref(), Some("dst"));
-                assert_eq!(dst, None);
-                assert!(read_stdin);
-            }
-            _ => panic!("expected st put"),
-        }
+            } if lp == "dst"
+        ));
     }
 
     #[test]
     fn st_ls_parses_optional_path_and_flags() {
-        match Cli::parse_from(["walrus", "st", "ls"]).cmd {
-            Cmd::St {
-                op: StOp::Ls { path, recursive },
-                ..
-            } => {
-                assert_eq!(path, None);
-                assert!(!recursive);
-            }
-            _ => panic!("expected st ls"),
-        }
-        match Cli::parse_from(["walrus", "st", "ls", "foo", "-r"]).cmd {
+        assert!(matches!(
+            st(&["ls"]),
             Cmd::St {
                 op: StOp::Ls {
-                    path, recursive, ..
+                    path: None,
+                    recursive: false
                 },
                 ..
-            } => {
-                assert_eq!(path.as_deref(), Some("foo"));
-                assert!(recursive);
             }
-            _ => panic!("expected st ls"),
-        }
+        ));
+        assert!(matches!(
+            st(&["ls", "foo", "-r"]),
+            Cmd::St { op: StOp::Ls { path: Some(p), recursive: true }, .. } if p == "foo"
+        ));
     }
 
     #[test]
     fn st_persistent_glob_reaches_subcommand() {
         // global -g/--glob can appear after the subcommand
-        match Cli::parse_from(["walrus", "st", "rm", "foo", "--glob"]).cmd {
-            Cmd::St { glob, op } => {
-                assert!(glob);
-                assert!(matches!(op, StOp::Rm { .. }));
+        assert!(matches!(
+            Cli::parse_from(["walrus", "st", "rm", "foo", "--glob"]).cmd,
+            Cmd::St {
+                glob: true,
+                op: StOp::Rm { .. }
             }
-            _ => panic!("expected st rm"),
-        }
+        ));
     }
 
     #[test]
     fn st_copy_parses_flags() {
-        match Cli::parse_from([
-            "walrus", "st", "copy", "--from", "a", "--to", "b", "-p", "pre", "-d", "-e",
-        ])
-        .cmd
-        {
+        assert!(matches!(
+            st(&["copy", "--from", "a", "--to", "b", "-p", "pre", "-d", "-e"]),
             Cmd::St {
-                op:
-                    StOp::Copy {
-                        from,
-                        to,
-                        prefix,
-                        decrypt_source,
-                        encrypt_source,
-                    },
+                op: StOp::Copy { from, to, prefix, decrypt_source: true, encrypt_source: true },
                 ..
-            } => {
-                assert_eq!(from, "a");
-                assert_eq!(to, "b");
-                assert_eq!(prefix, "pre");
-                assert!(decrypt_source);
-                assert!(encrypt_source);
-            }
-            _ => panic!("expected st copy"),
-        }
+            } if from == "a" && to == "b" && prefix == "pre"
+        ));
     }
 
     #[test]
     fn walg_daemon_client_name_rewrites_to_daemon_client() {
-        let argv: Vec<OsString> = [
+        let argv = [
             "/usr/bin/walg-daemon-client",
             "/tmp/wal-g",
             "wal-push",
             "000000010000000000000001",
-        ]
-        .iter()
-        .map(OsString::from)
-        .collect();
-        let rewritten = walg_daemon_client_argv(&argv).expect("multicall rewrite");
-        match Cli::parse_from(rewritten).cmd {
-            Cmd::DaemonClient { socket, op, .. } => {
-                assert_eq!(socket, PathBuf::from("/tmp/wal-g"));
-                match op {
-                    DaemonOp::WalPush { wal_filepath } => {
-                        assert_eq!(wal_filepath, PathBuf::from("000000010000000000000001"));
-                    }
-                    _ => panic!("expected wal-push op"),
-                }
-            }
-            _ => panic!("expected daemon-client"),
-        }
+        ];
+        assert!(matches!(
+            parse_from(argv).cmd,
+            Cmd::DaemonClient { socket, op: DaemonOp::WalPush { wal_filepath }, .. }
+                if socket == Path::new("/tmp/wal-g")
+                    && wal_filepath == Path::new("000000010000000000000001")
+        ));
     }
 
     #[test]
     fn other_program_names_are_not_rewritten() {
-        let argv: Vec<OsString> = ["/usr/bin/wal-g", "wal-show"]
-            .iter()
-            .map(OsString::from)
-            .collect();
-        assert!(walg_daemon_client_argv(&argv).is_none());
+        assert!(matches!(
+            parse_from(["/usr/bin/wal-g", "wal-show"]).cmd,
+            Cmd::WalShow { .. }
+        ));
     }
 
     #[test]
     fn daemon_accepts_positional_and_flag_socket() {
         // wal-g positional form (systemd ExecStart + `wal-g daemon <socket>`)
-        match Cli::parse_from(["walrus", "daemon", "/tmp/wal-g"]).cmd {
-            Cmd::Daemon {
-                socket,
-                socket_flag,
-            } => {
-                assert_eq!(socket, Some(PathBuf::from("/tmp/wal-g")));
-                assert_eq!(socket_flag, None);
-            }
-            _ => panic!("expected daemon"),
-        }
+        assert!(matches!(
+            Cli::parse_from(["walrus", "daemon", "/tmp/wal-g"]).cmd,
+            Cmd::Daemon { socket: Some(s), socket_flag: None } if s == Path::new("/tmp/wal-g")
+        ));
         // walrus-native flag form stays valid
-        match Cli::parse_from(["walrus", "daemon", "--socket", "/tmp/wal-g"]).cmd {
-            Cmd::Daemon {
-                socket,
-                socket_flag,
-            } => {
-                assert_eq!(socket, None);
-                assert_eq!(socket_flag, Some(PathBuf::from("/tmp/wal-g")));
-            }
-            _ => panic!("expected daemon"),
-        }
+        assert!(matches!(
+            Cli::parse_from(["walrus", "daemon", "--socket", "/tmp/wal-g"]).cmd,
+            Cmd::Daemon { socket: None, socket_flag: Some(s) } if s == Path::new("/tmp/wal-g")
+        ));
         // both at once is rejected
         assert!(Cli::try_parse_from(["walrus", "daemon", "/a", "--socket", "/b"]).is_err());
     }
@@ -1179,14 +1056,14 @@ mod tests {
     #[test]
     fn concurrent_commands_scale_with_cores() {
         // min(cores, concurrency-from-env); both factors are >=1
-        let mut cmds = vec![
+        let cmds = [
             vec!["walrus", "wal-prefetch", "seg", "/pg_wal"],
             vec!["walrus", "wal-restore", "/dst"],
+            #[cfg(feature = "backup")]
+            vec!["walrus", "backup-push"],
+            #[cfg(feature = "backup")]
+            vec!["walrus", "backup-fetch", "LATEST", "/dst"],
         ];
-        if cfg!(feature = "backup") {
-            cmds.push(vec!["walrus", "backup-push"]);
-            cmds.push(vec!["walrus", "backup-fetch", "LATEST", "/dst"]);
-        }
         for args in cmds {
             assert!(worker_threads_of(&args) >= 1);
         }

@@ -116,7 +116,7 @@ pub(super) async fn finalize_backup(f: Finalize<'_>) -> Result<()> {
                 ext
             )
         };
-        tracing::info!(target = "backup_push", "uploading {key} (pg_control tee)");
+        tracing::info!(target: "backup_push", "uploading separate pg_control archive to {key}");
         let raw: AsyncReader = Box::pin(std::io::Cursor::new(bytes.to_vec()));
         let compressed = compression::encode(settings.compression, raw, settings.compression_level);
         let encrypted = settings.encrypt(compressed);
@@ -142,7 +142,7 @@ pub(super) async fn finalize_backup(f: Finalize<'_>) -> Result<()> {
     };
     upload_json(storage, &files_metadata_key(&backup_name), &files_meta).await?;
 
-    let hostname = hostname().unwrap_or_default();
+    let hostname = hostname();
     let finish_time = Timestamp::now();
 
     let (incr_from_lsn, incr_from_name, incr_full_name, incr_count, incr_format) =
@@ -196,7 +196,7 @@ pub(super) async fn finalize_backup(f: Finalize<'_>) -> Result<()> {
     upload_json(storage, &sentinel_key(&backup_name), &v2).await?;
 
     tracing::info!(
-        target = "backup_push",
+        target: "backup_push",
         "wrote {backup_name} ({} parts, {} tablespace(s), {} bytes uncompressed, {} bytes compressed)",
         part_count,
         tablespace_count,
@@ -221,12 +221,13 @@ async fn upload_json<T: serde::Serialize>(
         .with_context(|| format!("put {key}"))
 }
 
-fn hostname() -> Option<String> {
-    let out = std::process::Command::new("hostname").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+/// Empty on failure: buf stays zeroed
+fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: gethostname writes at most buf.len() bytes into buf
+    unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..len]).into_owned()
 }
 
 /// Wraps an AsyncReader to count bytes read (for uncompressed_size). The
@@ -373,7 +374,7 @@ pub(super) async fn build_delta_map_from_summaries(
         // present summaries stays fatal (see select_for_range)
         Err(crate::pg::wal_summaries::SummaryError::NoSummariesForRange { .. }) => {
             tracing::info!(
-                target = "backup_push",
+                target: "backup_push",
                 "no WAL summaries cover [{}, {}) timeline {timeline}; raw-walking whole range",
                 format_pg_lsn(first_used_lsn),
                 format_pg_lsn(first_not_used_lsn),
@@ -403,7 +404,7 @@ pub(super) async fn build_delta_map_from_summaries(
             continue;
         }
         tracing::info!(
-            target = "backup_push",
+            target: "backup_push",
             "WAL summaries miss [{}, {}); raw-walking it",
             format_pg_lsn(lo),
             format_pg_lsn(hi),
@@ -441,13 +442,13 @@ async fn wait_for_wal_archive(
     start_lsn: u64,
     end_lsn: u64,
 ) -> Result<()> {
-    let timeline = parse_timeline_from_backup_name(backup_name)
-        .ok_or_else(|| anyhow!("no timeline in backup name {backup_name}"))?;
+    let timeline =
+        parse_timeline_from_backup_name(backup_name).expect("backup name carries timeline");
     let seg_size = wal_segment_size();
     let mut seg = SegmentName::from_lsn(timeline, start_lsn, seg_size);
     let last = SegmentName::from_lsn(timeline, end_lsn.saturating_sub(1), seg_size);
     tracing::info!(
-        target = "backup_push",
+        target: "backup_push",
         "waiting for WAL segments {} through {} to be archived",
         seg.format(),
         last.format(),
@@ -466,7 +467,7 @@ async fn wait_for_wal_archive(
             poll = Duration::from_secs(1);
         }
         tracing::debug!(
-            target = "backup_push",
+            target: "backup_push",
             "waiting for WAL segment {}",
             seg.format()
         );
@@ -474,7 +475,7 @@ async fn wait_for_wal_archive(
         poll = (poll * 2).min(ARCHIVE_WAIT_MAX_POLL);
     }
     tracing::info!(
-        target = "backup_push",
+        target: "backup_push",
         "all WAL segments required for backup are archived"
     );
     Ok(())
@@ -523,9 +524,7 @@ async fn archived_segments(
             .await
             .with_context(|| format!("list {prefix}"))?
         {
-            let Some(file) = meta.key.strip_prefix(&folder) else {
-                continue;
-            };
+            let file = meta.key.strip_prefix(&folder).unwrap_or(&meta.key);
             let Some((name, suffix)) = file.split_at_checked(SEGMENT_NAME_LEN) else {
                 continue;
             };
@@ -670,6 +669,28 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn corrupt_summary_fails_map_build() {
+        let seg = 0x0100_0000u64;
+        let tmp = tempfile::tempdir().unwrap();
+        let summaries = tmp.path().join("pg_wal/summaries");
+        std::fs::create_dir_all(&summaries).unwrap();
+        let fname = format!("{:08X}{:016X}{:016X}.summary", 1, seg, 2 * seg);
+        std::fs::write(summaries.join(fname), [0u8; 32]).unwrap();
+        let storage = crate::pg::backup::test_fixtures::fs_store(tmp.path());
+        let err = build_delta_map_from_summaries(
+            &Settings::default(),
+            &storage,
+            Some(tmp.path()),
+            1,
+            seg,
+            2 * seg,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("read WAL summaries"), "{err:#}");
+    }
+
     #[test]
     fn delta_failure_clears_increment_sentinel_fields() {
         // delta_context None (failed/absent delta build) → every increment
@@ -706,7 +727,8 @@ mod tests {
     #[tokio::test]
     async fn wait_for_archive_covers_lsn_range() {
         use crate::pg::backup::format_backup_name;
-        use crate::pg::backup::test_fixtures::{fs_store, lsn_for_seg, put_bytes};
+        use crate::pg::backup::test_fixtures::{fs_store, lsn_for_seg, put_bytes, trace_all};
+        trace_all();
         let dir = tempfile::tempdir().unwrap();
         let storage = fs_store(dir.path());
         let name = format_backup_name(3, lsn_for_seg(10) + 1, wal_segment_size());
@@ -721,6 +743,10 @@ mod tests {
         };
         put_bytes(&storage, &wal(10, ".zst"), Vec::new()).await;
         put_bytes(&storage, &wal(11, ""), Vec::new()).await;
+        // junk under segment prefix: trailing dot, glued suffix, short name
+        put_bytes(&storage, &wal(12, "."), Vec::new()).await;
+        put_bytes(&storage, &wal(12, "x"), Vec::new()).await;
+        put_bytes(&storage, &wal(12, "")[..wal(12, "").len() - 1], Vec::new()).await;
         let wait = |end| {
             let (storage, name) = (storage.clone(), name.clone());
             async move {
@@ -738,5 +764,35 @@ mod tests {
         assert!(wait(lsn_for_seg(12) + 1).await.is_err());
         put_bytes(&storage, &wal(12, ""), Vec::new()).await;
         wait(lsn_for_seg(12) + 1).await.unwrap().unwrap();
+    }
+
+    /// Range crossing a log id lists each log's segments separately
+    #[tokio::test]
+    async fn wait_for_archive_spans_log_ids() {
+        use crate::pg::backup::format_backup_name;
+        use crate::pg::backup::test_fixtures::{Op, fault_store, fs_store, lsn_for_seg, put_bytes};
+        let dir = tempfile::tempdir().unwrap();
+        let storage = fs_store(dir.path());
+        let name = format_backup_name(1, lsn_for_seg(255), wal_segment_size());
+        for seg in [255, 256] {
+            let seg = SegmentName::from_lsn(1, lsn_for_seg(seg), wal_segment_size());
+            let key = format!("{}/{}", crate::pg::WAL_FOLDER, seg.format());
+            put_bytes(&storage, &key, Vec::new()).await;
+        }
+        let (start, end) = (lsn_for_seg(255), lsn_for_seg(256) + 1);
+        wait_for_wal_archive(&storage, &name, start, end)
+            .await
+            .unwrap();
+
+        for op in [Op::List, Op::ListItem] {
+            let faulty = match op {
+                Op::List => fault_store(storage.clone(), |op, _| op == Op::List),
+                _ => fault_store(storage.clone(), |op, _| op == Op::ListItem),
+            };
+            let err = wait_for_wal_archive(&faulty, &name, start, end)
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("injected"), "{err:#}");
+        }
     }
 }

@@ -312,13 +312,7 @@ fn read_block_header_part<'a>(
     record: &mut XLogRecord<'a>,
     buf: &mut &'a [u8],
 ) -> Result<(), ParseError> {
-    let total = record.header.total_record_length as usize;
-    if total < X_LOG_RECORD_HEADER_SIZE {
-        return Err(ParseError::BadRecordLength(
-            record.header.total_record_length,
-        ));
-    }
-    let body_len = total - X_LOG_RECORD_HEADER_SIZE;
+    let body_len = record.header.total_record_length as usize - X_LOG_RECORD_HEADER_SIZE;
     let mut c = HdrCursor::new(buf, body_len);
 
     let mut last_rel: Option<RelFileNode> = None;
@@ -382,7 +376,7 @@ fn read_xlog_record_main_data<'a>(len: u32, buf: &mut &'a [u8]) -> Result<&'a [u
     take(buf, len as usize, "mainData")
 }
 
-pub(crate) fn read_xlog_record_body<'a>(
+fn read_xlog_record_body<'a>(
     header: XLogRecordHeader,
     buf: &mut &'a [u8],
 ) -> Result<XLogRecord<'a>, ParseError> {
@@ -427,11 +421,7 @@ pub fn for_each_block_location_in_record<F: FnMut(BlockLocation)>(
     {
         return Ok(());
     }
-    let total = header.total_record_length as usize;
-    if total < X_LOG_RECORD_HEADER_SIZE {
-        return Err(ParseError::BadRecordLength(header.total_record_length));
-    }
-    let body_len = total - X_LOG_RECORD_HEADER_SIZE;
+    let body_len = header.total_record_length as usize - X_LOG_RECORD_HEADER_SIZE;
     let mut c = HdrCursor::new(buf, body_len);
     let mut last_rel: Option<RelFileNode> = None;
     let mut max_block_id: i32 = -1;
@@ -499,35 +489,24 @@ pub(crate) struct AlignedReader<'a> {
 }
 
 impl<'a> AlignedReader<'a> {
-    pub fn take(&mut self, n: usize, field: &'static str) -> Result<&'a [u8], ParseError> {
-        if self.buf.len() < n {
-            return Err(ParseError::Short {
-                field,
-                need: n,
-                have: self.buf.len(),
-            });
-        }
+    /// Callers clamp `n` to `buf.len()`
+    pub fn take(&mut self, n: usize) -> &'a [u8] {
         let (h, r) = self.buf.split_at(n);
         self.buf = r;
         self.consumed += n;
-        Ok(h)
+        h
     }
 
     /// Read & discard alignment padding so consumed % alignment == 0
-    pub fn read_to_alignment(&mut self) -> Result<(), ParseError> {
+    pub fn read_to_alignment(&mut self) {
         let pad = X_LOG_RECORD_ALIGNMENT - self.consumed % X_LOG_RECORD_ALIGNMENT;
         if pad == X_LOG_RECORD_ALIGNMENT {
-            return Ok(());
+            return;
         }
-        if self.buf.len() < pad {
-            // EOF mid-padding: silently absorb (matches wal-g EOF-on-alignment)
-            self.consumed += self.buf.len();
-            self.buf = &[];
-            return Ok(());
-        }
+        // EOF mid-padding: silently absorb (matches wal-g EOF-on-alignment)
+        let pad = pad.min(self.buf.len());
         self.buf = &self.buf[pad..];
         self.consumed += pad;
-        Ok(())
     }
 }
 
@@ -541,14 +520,14 @@ impl<'a> AlignedReader<'a> {
 pub(crate) fn try_read_xlog_record_data(
     ar: &mut AlignedReader<'_>,
 ) -> Result<(Vec<u8>, bool), ParseError> {
-    ar.read_to_alignment()?;
+    ar.read_to_alignment();
     if ar.buf.is_empty() {
         return Ok((Vec::new(), false));
     }
     let want = X_LOG_RECORD_HEADER_SIZE.min(ar.buf.len());
-    let header_bytes = ar.take(want, "recordHeader")?;
+    let header_bytes = ar.take(want);
     if header_bytes.len() < X_LOG_RECORD_HEADER_SIZE {
-        if !header_bytes.is_empty() && all_zero(header_bytes) {
+        if all_zero(header_bytes) {
             return Err(ParseError::ZeroRecordHeader);
         }
         return Ok((header_bytes.to_vec(), false));
@@ -558,7 +537,7 @@ pub(crate) fn try_read_xlog_record_data(
     let body_size = header.total_record_length as usize - X_LOG_RECORD_HEADER_SIZE;
     let body_want = body_size.min(WAL_PAGE_SIZE as usize);
     let body_take = body_want.min(ar.buf.len());
-    let body_bytes = ar.take(body_take, "recordBody")?;
+    let body_bytes = ar.take(body_take);
     let whole = body_take == body_size;
     let mut data = Vec::with_capacity(header_bytes.len() + body_bytes.len());
     data.extend_from_slice(header_bytes);
@@ -804,6 +783,172 @@ mod tests {
         let r = parse_record_from_bytes(&bytes).unwrap();
         assert!(r.blocks[0].header.image_header.is_compressed());
         assert_eq!(r.blocks[0].image.len(), compressed.len());
+    }
+
+    fn record(total: usize, body: &[u8]) -> Vec<u8> {
+        let mut v = encode_record_header(&XLogRecordHeader {
+            total_record_length: total as u32,
+            resource_manager_id: RmId::Heap as u8,
+            ..Default::default()
+        });
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn whole(body: &[u8]) -> Vec<u8> {
+        record(X_LOG_RECORD_HEADER_SIZE + body.len(), body)
+    }
+
+    /// spc 1, db 2, rel 3, block 4
+    const LOC: [u8; 16] = [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0];
+
+    fn block(fork_flags: u8, data_length: u16) -> Vec<u8> {
+        let mut b = vec![0, fork_flags];
+        b.extend_from_slice(&data_length.to_le_bytes());
+        b
+    }
+
+    fn image_block(len: u16, off: u16, info: u8) -> Vec<u8> {
+        let mut b = block(crate::types::BKP_BLOCK_HAS_IMAGE, 0);
+        b.extend_from_slice(&len.to_le_bytes());
+        b.extend_from_slice(&off.to_le_bytes());
+        b.push(info);
+        b
+    }
+
+    /// Record and location walkers must reject `bytes` alike
+    fn both_err(bytes: &[u8]) -> ParseError {
+        let loc_err = for_each_block_location_in_record(bytes, |_| {}).unwrap_err();
+        let err = parse_record_from_bytes(bytes).unwrap_err();
+        assert_eq!(loc_err.to_string(), err.to_string());
+        err
+    }
+
+    #[test]
+    fn malformed_records_rejected() {
+        use crate::types::{BKP_BLOCK_HAS_DATA, XLR_BLOCK_ID_ORIGIN};
+        let short_data = [XLR_BLOCK_ID_DATA_SHORT];
+        assert!(matches!(
+            both_err(&record(X_LOG_RECORD_HEADER_SIZE + 2, &short_data)),
+            ParseError::Short {
+                field: "mainDataLen8",
+                need: 1,
+                have: 0
+            }
+        ));
+        assert!(matches!(
+            both_err(&record(
+                X_LOG_RECORD_HEADER_SIZE + 2,
+                &[XLR_BLOCK_ID_ORIGIN, 0, 0]
+            )),
+            ParseError::ShrinkUnderflow {
+                remaining: 1,
+                requested: 2
+            }
+        ));
+        assert!(matches!(
+            both_err(&whole(&[XLR_BLOCK_ID_DATA_SHORT, 5])),
+            ParseError::ShrinkUnderflow {
+                remaining: 0,
+                requested: 5
+            }
+        ));
+        assert!(matches!(
+            both_err(&record(10, &[])),
+            ParseError::BadRecordLength(10)
+        ));
+        assert!(matches!(
+            both_err(&whole(&[40])),
+            ParseError::BadBlockId(40)
+        ));
+        let twice = [block(0, 0), LOC.to_vec(), block(0, 0), LOC.to_vec()].concat();
+        assert!(matches!(
+            both_err(&whole(&twice)),
+            ParseError::OutOfOrderBlock { actual: 0, last: 0 }
+        ));
+        assert!(matches!(
+            both_err(&whole(&block(BKP_BLOCK_HAS_DATA, 0))),
+            ParseError::InconsistentBlockData {
+                has_data: true,
+                data_length: 0
+            }
+        ));
+    }
+
+    #[test]
+    fn inconsistent_image_headers_rejected() {
+        use crate::types::BKP_IMAGE_COMPRESS_PGLZ;
+        let full = BLOCK_SIZE;
+        for bad in [
+            image_block(full, 0, BKP_IMAGE_HAS_HOLE),
+            image_block(full, 5, 0),
+        ] {
+            assert!(matches!(
+                both_err(&whole(&bad)),
+                ParseError::InconsistentImageHole
+            ));
+        }
+        assert!(matches!(
+            both_err(&whole(&image_block(full, 0, BKP_IMAGE_COMPRESS_PGLZ))),
+            ParseError::InconsistentImageLength {
+                has_hole: false,
+                compressed: true,
+                len: 8192
+            }
+        ));
+        assert!(matches!(
+            both_err(&whole(&image_block(full + 1, 0, 0))),
+            ParseError::InconsistentImageLength {
+                has_hole: false,
+                compressed: false,
+                len: 8193
+            }
+        ));
+    }
+
+    #[test]
+    fn compressed_image_with_hole_reads_hole_length() {
+        use crate::types::BKP_IMAGE_COMPRESS_PGLZ;
+        let image = [0xEE; 100];
+        let mut body = image_block(100, 10, BKP_IMAGE_HAS_HOLE | BKP_IMAGE_COMPRESS_PGLZ);
+        body.extend_from_slice(&50u16.to_le_bytes());
+        body.extend_from_slice(&LOC);
+        body.extend_from_slice(&image);
+        let bytes = whole(&body);
+        let r = parse_record_from_bytes(&bytes).unwrap();
+        let ih = &r.blocks[0].header.image_header;
+        assert_eq!((ih.hole_offset, ih.hole_length), (10, 50));
+        assert_eq!(
+            ih.compression_method(),
+            Some(crate::types::FpiCompressionMethod::Pglz)
+        );
+        assert_eq!(&*r.blocks[0].image, &image[..]);
+    }
+
+    #[test]
+    fn origin_and_toplevel_xid_frames() {
+        use crate::types::XLR_BLOCK_ID_ORIGIN;
+        let mut body = vec![XLR_BLOCK_ID_ORIGIN, 7, 0, XLR_BLOCK_ID_TOPLEVEL_XID];
+        body.extend_from_slice(&9u32.to_le_bytes());
+        body.extend_from_slice(&[0, 0, 0, 0]);
+        body.extend_from_slice(&LOC);
+        let bytes = whole(&body);
+        let r = parse_record_from_bytes(&bytes).unwrap();
+        assert_eq!((r.origin, r.toplevel_xid), (7, 9));
+        let mut locs = Vec::new();
+        for_each_block_location_in_record(&bytes, |l| locs.push(l)).unwrap();
+        assert_eq!(locs, [BlockLocation::new(1, 2, 3, 4)]);
+    }
+
+    #[test]
+    fn rejects_unknown_page_flags() {
+        let mut page = [0; 20];
+        page[..2].copy_from_slice(&XLP_PAGE_MAGIC_PG15.to_le_bytes());
+        page[2..4].copy_from_slice(&0x8u16.to_le_bytes());
+        assert!(matches!(
+            read_xlog_page_header(&mut page.as_slice()),
+            Err(ParseError::InvalidPageHeader)
+        ));
     }
 
     #[test]

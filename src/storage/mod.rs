@@ -111,28 +111,11 @@ pub(crate) fn is_transient_status(status: u16) -> bool {
 #[cfg(any(feature = "s3", feature = "gcs"))]
 impl From<reqwest::Error> for StorageError {
     fn from(e: reqwest::Error) -> Self {
-        if let Some(st) = e.status() {
-            StorageError::Http {
-                status: st.as_u16(),
-                body: e.to_string(),
-            }
-        } else {
-            StorageError::Transport(e.to_string())
-        }
+        StorageError::Transport(e.to_string())
     }
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
-
-/// Outcome of a create-if-absent PUT ([`Storage::put_if_absent`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PutIfAbsentOutcome {
-    /// No object existed at the key; the body was written.
-    Created,
-    /// An object already existed; nothing was written — a benign skip. The
-    /// existing object is authoritative and is never overwritten.
-    AlreadyExists,
-}
 
 /// Object storage backend
 ///
@@ -144,24 +127,6 @@ pub trait Storage: Send + Sync {
 
     /// Upload object. `size_hint` lets s3 backend pick single-PUT vs multipart
     async fn put(&self, key: &str, body: AsyncReader, size_hint: Option<u64>) -> Result<()>;
-
-    /// Upload `body` only if no object exists at `key`, via a backend-native
-    /// atomic create-if-absent write (S3 `If-None-Match: *`, GCS
-    /// `ifGenerationMatch=0`, fs `O_EXCL`). Returns [`PutIfAbsentOutcome::Created`]
-    /// on a fresh write and [`PutIfAbsentOutcome::AlreadyExists`] when the object
-    /// is already present (a benign skip — the existing object is never
-    /// overwritten). Backends without conditional-write support return
-    /// `Err(StorageError::Unimplemented(_))` so callers can fall back to a plain
-    /// [`Storage::put`]. `size_hint`, when known, sizes the buffer.
-    async fn put_if_absent(
-        &self,
-        key: &str,
-        body: AsyncReader,
-        size_hint: Option<u64>,
-    ) -> Result<PutIfAbsentOutcome> {
-        let _ = (key, body, size_hint);
-        Err(StorageError::Unimplemented("put_if_absent"))
-    }
 
     /// Download object as streaming reader
     async fn get(&self, key: &str) -> Result<AsyncReader>;
@@ -262,10 +227,8 @@ mod tests {
             sock.write_all(head.as_bytes()).await.unwrap();
             for _ in 0..chunks {
                 tokio::time::sleep(gap).await;
-                if sock.write_all(&vec![b'x'; chunk]).await.is_err() {
-                    return;
-                }
-                sock.flush().await.unwrap();
+                // client may hang up on a stall, ignore that write error
+                let _ = sock.write_all(&vec![b'x'; chunk]).await;
             }
         });
         format!("http://{addr}/obj")
@@ -301,11 +264,8 @@ mod tests {
             .read_timeout(budget)
             .build()
             .unwrap();
-        let stalled = match client.get(&url).send().await {
-            Ok(resp) => resp.bytes().await.err(),
-            Err(e) => Some(e),
-        };
-        assert!(stalled.is_some(), "a stalled body must fail");
+        let stalled = client.get(&url).send().await.unwrap().bytes().await;
+        assert!(stalled.is_err(), "a stalled body must fail");
     }
 
     #[test]
@@ -348,18 +308,11 @@ mod tests {
 
         let b = UploadBody::read(reader(b"abcd"), None, 4).await.unwrap();
         assert!(matches!(b, UploadBody::Buffered(b) if b.as_ref() == b"abcd"));
-        let UploadBody::Stream(r) = UploadBody::read(reader(b"abcdef"), None, 4).await.unwrap()
-        else {
-            panic!("overflow must stream");
-        };
-        assert_eq!(read_all(r).await, b"abcdef");
-        let UploadBody::Stream(r) = UploadBody::read(reader(b"abcdef"), Some(6), 4)
-            .await
-            .unwrap()
-        else {
-            panic!("oversize hint must stream");
-        };
-        assert_eq!(read_all(r).await, b"abcdef");
+        for hint in [None, Some(6)] {
+            let b = UploadBody::read(reader(b"abcdef"), hint, 4).await.unwrap();
+            let UploadBody::Stream(r) = b else { panic!() };
+            assert_eq!(read_all(r).await, b"abcdef", "{hint:?}");
+        }
     }
 
     #[cfg(any(feature = "s3", feature = "gcs"))]

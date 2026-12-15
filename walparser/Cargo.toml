@@ -1,6 +1,6 @@
 [package]
 name = "pg-walparser"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.90"
 description = "PostgreSQL WAL (XLOG) record parser, no_std + alloc"
@@ -16,5 +16,5 @@ thiserror = { version = "2", default-features = false }
 [features]
 default = ["std"]
 # std::io adapters: WalParser::save/load, extract_locations_from_wal_file,
-# delta location list readers/writers
+# delta location list writers
 std = ["thiserror/std"]

@@ -109,6 +109,16 @@ mod tests {
     }
 
     #[test]
+    fn notify_tolerates_unreachable_socket() {
+        let _g = lock_env();
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("absent.sock");
+        set_env("NOTIFY_SOCKET", Some(absent.to_str().unwrap()));
+        notify("READY=1"); // send fails, logged at debug
+        set_env("NOTIFY_SOCKET", None);
+    }
+
+    #[test]
     fn send_reaches_abstract_namespace_socket() {
         use std::os::linux::net::SocketAddrExt;
         use std::os::unix::net::SocketAddr;

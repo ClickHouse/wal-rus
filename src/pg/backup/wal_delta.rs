@@ -358,7 +358,7 @@ async fn remove_group_files(folder: &Path, group_name: &str) {
         if let Err(e) = tokio::fs::remove_file(&p).await
             && e.kind() != io::ErrorKind::NotFound
         {
-            tracing::warn!(target = "wal_push", "remove {}: {e}", p.display());
+            tracing::warn!(target: "wal_push", "remove {}: {e}", p.display());
         }
     }
 }
@@ -411,7 +411,7 @@ async fn finalize_and_upload(
         .await
         .with_context(|| format!("put {key}"))?;
     tracing::info!(
-        target = "wal_push",
+        target: "wal_push",
         "uploaded delta sidecar {key} ({size} bytes)"
     );
     Ok(())
@@ -485,7 +485,7 @@ pub async fn record_segment(
         let parser = WalParser::from_current_record_head(last_head);
         finalize_and_upload(settings, storage, &folder, &group_name, &combined, &parser).await?;
         remove_group_files(&folder, &group_name).await;
-        tracing::debug!(target = "wal_push", "delta group {group_name} complete");
+        tracing::debug!(target: "wal_push", "delta group {group_name} complete");
     } else {
         save_part(&folder, &group_name, &part).await?;
     }
@@ -495,6 +495,8 @@ pub async fn record_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "backup")]
+    use crate::pg::backup::test_fixtures::one_record_segment;
     use crate::pg::wal::segment::DEFAULT_WAL_SEG_SIZE;
     #[cfg(feature = "backup")]
     use crate::pg::walparser::XLP_PAGE_MAGIC_PG15;
@@ -597,49 +599,6 @@ mod tests {
         }
         p.prev_head = Some(vec![]);
         assert!(p.combine().unwrap().is_empty());
-    }
-
-    /// 8 KiB WAL page holding one heap record that references a single block
-    /// (`base/16384/16385` block `block`), rest zero-padded. No FPI, no
-    /// cross-page tail, so a per-segment parser sees exactly one in-segment
-    /// record and leaves no trailing head
-    #[cfg(feature = "backup")]
-    fn one_record_segment(block: u32) -> Vec<u8> {
-        use crate::pg::walparser::{RmId, X_LOG_RECORD_HEADER_SIZE, XLP_LONG_HEADER};
-        let mut body = Vec::new();
-        body.push(0u8); // block id 0
-        body.push(0u8); // fork_flags: no data, no image
-        body.extend_from_slice(&0u16.to_le_bytes()); // data_length
-        body.extend_from_slice(&1663u32.to_le_bytes()); // spc
-        body.extend_from_slice(&16384u32.to_le_bytes()); // db
-        body.extend_from_slice(&16385u32.to_le_bytes()); // rel
-        body.extend_from_slice(&block.to_le_bytes());
-
-        let total = X_LOG_RECORD_HEADER_SIZE + body.len();
-        let mut rec = Vec::new();
-        rec.extend_from_slice(&(total as u32).to_le_bytes()); // total_record_length
-        rec.extend_from_slice(&0u32.to_le_bytes()); // xact
-        rec.extend_from_slice(&0u64.to_le_bytes()); // prev
-        rec.push(0u8); // info
-        rec.push(RmId::Heap as u8); // rmid
-        rec.push(0u8); // pad
-        rec.push(0u8); // pad
-        rec.extend_from_slice(&0u32.to_le_bytes()); // crc
-        rec.extend_from_slice(&body);
-
-        let mut page = Vec::with_capacity(WAL_PAGE_SIZE as usize);
-        page.extend_from_slice(&XLP_PAGE_MAGIC_PG15.to_le_bytes());
-        page.extend_from_slice(&XLP_LONG_HEADER.to_le_bytes());
-        page.extend_from_slice(&1u32.to_le_bytes()); // timeline
-        page.extend_from_slice(&0u64.to_le_bytes()); // page_address
-        page.extend_from_slice(&0u32.to_le_bytes()); // remaining_data_len
-        page.extend_from_slice(&12345u64.to_le_bytes()); // sysid
-        page.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes()); // seg_size
-        page.extend_from_slice(&8192u32.to_le_bytes()); // xlog_block_size
-        page.extend_from_slice(&[0u8; 4]); // align 36 → 40
-        page.extend_from_slice(&rec);
-        page.resize(WAL_PAGE_SIZE as usize, 0);
-        page
     }
 
     #[cfg(feature = "backup")]
@@ -1182,6 +1141,7 @@ mod tests {
     #[tokio::test]
     async fn full_walk_falls_back_on_multi_segment_record() {
         use crate::pg::backup::delta::build_delta_map_from_wal;
+        crate::pg::backup::test_fixtures::trace_all();
         use crate::storage::DynStorage;
         use crate::storage::fs::FsStorage;
         use std::sync::Arc;
@@ -1425,5 +1385,132 @@ mod tests {
         build_delta_map_from_wal(&settings, &storage, 1, start_lsn, end_lsn, none, None)
             .await
             .expect_err("corrupt sidecar with no raw WAL must error, not fold a partial map");
+    }
+
+    #[cfg(feature = "backup")]
+    #[test]
+    fn parse_segment_rejects_tail_mid_segment() {
+        let mut bytes = one_record_segment(1);
+        bytes.extend(cont_header_page(10, &[0; 10]));
+        let err = parse_segment(&bytes)
+            .err()
+            .expect("tail after first record");
+        assert!(
+            format!("{err:#}").contains("discarded record tail"),
+            "{err:#}"
+        );
+    }
+
+    #[cfg(feature = "backup")]
+    #[test]
+    fn combine_stitches_record_across_segments() {
+        let record = boundary_block_record(9049);
+        let mut p = PartFile::new();
+        for i in 0..WAL_FILES_IN_DELTA as usize {
+            p.tails[i] = Some(vec![]);
+            p.heads[i] = Some(vec![]);
+        }
+        p.prev_head = Some(vec![]);
+        p.heads[0] = Some(record[..8152].to_vec());
+        p.tails[1] = Some(record[8152..].to_vec());
+        let blocks: Vec<u32> = p.combine().unwrap().iter().map(|l| l.block_no).collect();
+        assert_eq!(blocks, vec![7]);
+        p.tails[1] = Some(vec![0; 4]);
+        let err = p.combine().unwrap_err();
+        assert!(format!("{err:#}").contains("at position 1"), "{err:#}");
+    }
+
+    #[test]
+    fn part_file_load_rejects_bad_header() {
+        let err = PartFile::load(&[0u8; 5][..]).unwrap_err();
+        assert!(err.to_string().contains("bad part magic"), "{err}");
+        let mut buf = PART_MAGIC.to_le_bytes().to_vec();
+        buf.push(PART_VERSION + 1);
+        let err = PartFile::load(buf.as_slice()).unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported part version"),
+            "{err}"
+        );
+    }
+
+    #[cfg(feature = "backup")]
+    #[tokio::test]
+    async fn data_folder_io_errors() {
+        use crate::pg::backup::test_fixtures::{Op, fault_store, fs_store, trace_all};
+        trace_all();
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path();
+        std::fs::create_dir(part_path(folder, "g")).unwrap();
+        let err = load_part(folder, "g").await.unwrap_err();
+        assert!(format!("{err:#}").contains("read part file"), "{err:#}");
+
+        // a directory where the working file belongs survives cleanup
+        std::fs::create_dir(local_delta_path(folder, "g")).unwrap();
+        remove_group_files(folder, "g").await;
+        assert!(local_delta_path(folder, "g").is_dir());
+
+        let bucket = tmp.path().join("bucket");
+        let storage = fault_store(fs_store(&bucket), |op, _| op == Op::Put);
+        let settings = test_settings(&bucket);
+        let parser = WalParser::new();
+        let res = finalize_and_upload(&settings, &storage, folder, "h", &[], &parser).await;
+        assert!(format!("{:#}", res.unwrap_err()).contains("put "));
+    }
+
+    #[cfg(feature = "backup")]
+    #[tokio::test]
+    async fn record_segment_path_errors() {
+        use crate::pg::backup::test_fixtures::fs_store;
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = test_settings(tmp.path());
+        let storage = fs_store(tmp.path());
+        let name = "000000010000000000000001";
+        let record = |p: PathBuf| {
+            let (settings, storage) = (&settings, &storage);
+            async move {
+                format!(
+                    "{:#}",
+                    record_segment(settings, storage, &p, name)
+                        .await
+                        .unwrap_err()
+                )
+            }
+        };
+        assert!(record(PathBuf::from("/")).await.contains("has no parent"));
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(record(file.join(name)).await.contains("create data folder"));
+        assert!(record(tmp.path().join(name)).await.contains("read "));
+    }
+
+    /// Fall back to serial parsing if a reassembled record fails to parse.
+    #[cfg(feature = "backup")]
+    #[tokio::test]
+    async fn full_walk_unparseable_boundary_record_walks_serially() {
+        use crate::pg::backup::delta::build_delta_map_from_wal;
+        use crate::pg::backup::test_fixtures::{fs_store, trace_all};
+        trace_all();
+        let seg_size = DEFAULT_WAL_SEG_SIZE;
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = test_settings(tmp.path());
+        let storage = fs_store(tmp.path());
+        let (total, split) = (9049, 8152);
+        let mut record = boundary_block_record(total);
+        record[24] = 40; // invalid block id
+        put_segment(&storage, 1, long_header_page(&record[..split])).await;
+        let tail = cont_header_page((total - split) as u32, &record[split..]);
+        put_segment(&storage, 2, tail).await;
+        let none = compression::Method::None;
+        let res = build_delta_map_from_wal(
+            &settings,
+            &storage,
+            1,
+            seg_size,
+            2 * seg_size + 100,
+            none,
+            None,
+        );
+        let err = res.await.unwrap_err();
+        assert!(format!("{err:#}").contains("parse segment"), "{err:#}");
     }
 }

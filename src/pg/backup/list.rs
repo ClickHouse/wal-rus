@@ -63,7 +63,7 @@ pub async fn collect(storage: DynStorage) -> Result<Vec<BackupSummary>> {
         let summary = match fetch_summary(&storage, &name).await {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!(target = "backup_list", "skip {name}: {e:#}");
+                tracing::warn!(target: "backup_list", "skip {name}: {e:#}");
                 BackupSummary {
                     name,
                     start_time: mtime,
@@ -125,7 +125,7 @@ fn print_plain(backups: &[BackupSummary]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pg::backup::test_fixtures::{fs_store, put_bytes, put_sentinel};
+    use crate::pg::backup::test_fixtures::{Op, fault_store, fs_store, put_bytes, put_sentinel};
     use crate::pg::backup::{BackupSentinelDto, BackupSentinelDtoV2, sentinel_key};
 
     fn sentinel(host: &str, ts: i64, perm: bool) -> BackupSentinelDtoV2 {
@@ -192,5 +192,28 @@ mod tests {
         // both output formats render without error
         handle(s.clone(), Format::Plain).await.unwrap();
         handle(s, Format::Json).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn collect_surfaces_list_error_and_plain_prints_unknown_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let failing = fault_store(fs_store(dir.path()), |op, _| op == Op::List);
+        let err = collect(failing).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("list basebackups_005/"),
+            "{err:#}"
+        );
+        print_plain(&[BackupSummary {
+            name: "base_x".into(),
+            start_time: None,
+            finish_time: None,
+            start_lsn: None,
+            finish_lsn: None,
+            pg_version: 0,
+            hostname: None,
+            is_permanent: false,
+            compressed_size: 0,
+            uncompressed_size: 0,
+        }]);
     }
 }

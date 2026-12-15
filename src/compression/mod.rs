@@ -9,7 +9,6 @@
 //! yields a reader that errors on first read
 
 use std::pin::Pin;
-use std::task::{Context, Poll};
 
 #[cfg(any(
     feature = "zstd",
@@ -32,7 +31,7 @@ use async_compression::tokio::bufread::{LzmaDecoder, LzmaEncoder};
 #[cfg(feature = "zstd")]
 use async_compression::tokio::bufread::{ZstdDecoder, ZstdEncoder};
 use thiserror::Error;
-use tokio::io::{AsyncBufRead, AsyncRead, BufReader, ReadBuf};
+use tokio::io::{AsyncBufRead, AsyncRead, BufReader};
 
 const BUF_CAPACITY: usize = 256 * 1024;
 
@@ -117,42 +116,49 @@ impl Method {
             Method::Gz => cfg!(feature = "gzip"),
         }
     }
-
-    fn unavailable_error(self) -> std::io::Error {
-        std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!(
-                "{self:?} compression requires walrus built with the `{}` feature",
-                self.feature()
-            ),
-        )
-    }
 }
 
 impl Default for Method {
     /// lz4 (wal-g's default) when built, else zstd, else no compression
     fn default() -> Self {
-        if cfg!(feature = "lz4") {
-            Method::Lz4
-        } else if cfg!(feature = "zstd") {
-            Method::Zstd
-        } else {
-            Method::None
-        }
+        [Method::Lz4, Method::Zstd]
+            .into_iter()
+            .find(|m| m.is_available())
+            .unwrap_or(Method::None)
     }
 }
 
 /// Stand-in for a compiled-out codec: fails the first read, so `encode` /
 /// `decode` keep their infallible signatures
-struct Unavailable(Method);
+#[cfg(not(all(
+    feature = "zstd",
+    feature = "lz4",
+    feature = "brotli",
+    feature = "lzma",
+    feature = "gzip"
+)))]
+mod unavailable {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
 
-impl AsyncRead for Unavailable {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        _buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Err(self.0.unavailable_error()))
+    pub(super) struct Unavailable(pub(super) super::Method);
+
+    impl AsyncRead for Unavailable {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "{:?} compression requires walrus built with the `{}` feature",
+                    self.0,
+                    self.0.feature()
+                ),
+            )))
+        }
     }
 }
 
@@ -209,8 +215,14 @@ pub fn encode_buffered(method: Method, input: AsyncBufReader, level: i32) -> Asy
             input,
             Level::Precise(gzip_level(level)),
         )),
-        #[allow(unreachable_patterns)]
-        m => Box::pin(Unavailable(m)),
+        #[cfg(not(all(
+            feature = "zstd",
+            feature = "lz4",
+            feature = "brotli",
+            feature = "lzma",
+            feature = "gzip"
+        )))]
+        m => Box::pin(unavailable::Unavailable(m)),
     }
 }
 
@@ -242,8 +254,14 @@ pub fn decode(method: Method, input: AsyncReader) -> AsyncReader {
             let buffered = BufReader::with_capacity(BUF_CAPACITY, input);
             Box::pin(GzipDecoder::new(buffered))
         }
-        #[allow(unreachable_patterns)]
-        m => Box::pin(Unavailable(m)),
+        #[cfg(not(all(
+            feature = "zstd",
+            feature = "lz4",
+            feature = "brotli",
+            feature = "lzma",
+            feature = "gzip"
+        )))]
+        m => Box::pin(unavailable::Unavailable(m)),
     }
 }
 
@@ -382,7 +400,10 @@ mod tests {
     fn availability_tracks_features() {
         assert!(Method::None.is_available());
         assert_eq!(Method::Lz4.is_available(), cfg!(feature = "lz4"));
-        assert_eq!(Method::Gz.feature(), "gzip");
+        assert_eq!(
+            Method::ALL.map(Method::feature),
+            ["zstd", "brotli", "lz4", "lzma", "gzip", ""]
+        );
         assert!(Method::default().is_available());
     }
 

@@ -196,9 +196,12 @@ fn dispatch_backup_mark_roundtrip() {
 fn dispatch_bail_arms_return_failure() {
     let dir = tempfile::tempdir().unwrap();
     seed_store(dir.path());
+    // PG commands fail fast on a missing socket dir instead of reaching a server
     let fail = |args: &[&str]| {
         !walrus_bin()
             .env("WALG_FILE_PREFIX", dir.path())
+            .env("PGHOST", dir.path().join("nosock"))
+            .env_remove("PGHOSTADDR")
             .args(args)
             .status()
             .unwrap()
@@ -217,4 +220,125 @@ fn dispatch_bail_arms_return_failure() {
     assert!(fail(&["delete", "before", "FULL", "x"]));
     // --user-data invalid JSON bails before any PG connection
     assert!(fail(&["backup-push", "--user-data", "{not json"]));
+    // debug level so the --verify notice formats
+    let verify = walrus_bin()
+        .env("WALG_FILE_PREFIX", dir.path())
+        .env("WALG_LOG_LEVEL", "debug")
+        .args(["backup-push", "--verify", "--user-data", "{not json"])
+        .status()
+        .unwrap();
+    assert!(!verify.success());
+    assert!(fail(&["backup-push", "--tar-size-threshold", "1", dst]));
+    assert!(fail(&["wal-receive", dst]));
+
+    // no sentinel carries this user data; naming a backup too is ambiguous
+    let ud = r#"{"k":1}"#;
+    for args in [
+        vec!["backup-fetch", dst, "--target-user-data", ud],
+        vec!["backup-mark", "--target-user-data", ud],
+        vec!["delete", "target", "--target-user-data", ud],
+        vec!["delete", "target", BACKUP, "--target-user-data", ud],
+        vec!["delete", "retain", "many"],
+    ] {
+        assert!(fail(&args), "expected failure for {args:?}");
+    }
+
+    // env user data plus a name is ambiguous
+    let both = walrus_bin()
+        .env("WALG_FILE_PREFIX", dir.path())
+        .env("WALG_FETCH_TARGET_USER_DATA", ud)
+        .args(["backup-fetch", dst, BACKUP])
+        .status()
+        .unwrap();
+    assert!(!both.success());
+
+    assert!(fail(&["daemon"]));
+    // socket path is a directory: stale-socket removal fails, serve returns
+    assert!(fail(&["daemon", dir.path().to_str().unwrap()]));
+}
+
+#[test]
+fn config_file_feeds_worker_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("walg.env");
+    let store = dir.path().join("store");
+    std::fs::write(
+        &config,
+        format!("WALG_THREADS=2\nWALG_FILE_PREFIX={}\n", store.display()),
+    )
+    .unwrap();
+    let status = walrus_bin()
+        .env_remove("WALG_THREADS")
+        .arg("--config")
+        .arg(&config)
+        .arg("wal-show")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn dispatch_st_subcommands() {
+    use std::io::Write;
+    use std::process::{Output, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let st = |args: &[&str], stdin: &[u8]| -> Output {
+        let mut child = walrus_bin()
+            .env("WALG_FILE_PREFIX", &store)
+            .arg("st")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let out = st(args, b"");
+        assert!(out.status.success(), "st {args:?} failed");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let local = dir.path().join("local");
+    std::fs::write(&local, b"hello").unwrap();
+    let local = local.to_str().unwrap();
+    ok(&["put", local, "obj", "--no-compress"]);
+    ok(&["put", local, "dir/x", "--no-compress"]);
+    let piped = st(
+        &["put", "--read-stdin", "piped.raw", "--no-compress"],
+        b"stdin!",
+    );
+    assert!(piped.status.success(), "put --read-stdin failed");
+    // put arg shapes wal-g RangeArgs(1,2) rejects
+    assert!(!st(&["put", "obj"], b"").status.success());
+    assert!(!st(&["put", "--read-stdin"], b"").status.success());
+
+    assert_eq!(ok(&["cat", "obj"]), "hello");
+    assert_eq!(ok(&["cat", "piped.raw", "--decompress"]), "stdin!");
+    assert_eq!(ok(&["--glob", "cat", "o*"]), "hello");
+    let got = dir.path().join("got");
+    ok(&["get", "dir/x", got.to_str().unwrap()]);
+    assert_eq!(std::fs::read(&got).unwrap(), b"hello");
+
+    let flat = ok(&["ls"]);
+    assert!(flat.contains("dir\t0\t\tdir/\n"), "{flat}");
+    assert!(flat.contains("\tobj\n"), "{flat}");
+    assert!(ok(&["ls", "-r"]).contains("\tdir/x\n"));
+    assert!(ok(&["--glob", "ls", "d*"]).starts_with("dir/:\n"));
+
+    ok(&["check", "read", "obj"]);
+    ok(&["check", "write"]);
+    let to = format!("file://{}", dir.path().join("copy").display());
+    ok(&["copy", "--to", &to]);
+    assert_eq!(
+        std::fs::read(dir.path().join("copy/piped.raw")).unwrap(),
+        b"stdin!"
+    );
+
+    ok(&["rm", "obj"]);
+    ok(&["--glob", "rm", "d*"]);
+    assert!(!st(&["rm", "obj"], b"").status.success());
 }
