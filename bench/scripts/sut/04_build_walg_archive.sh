@@ -1,25 +1,25 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Build and install the walg_archive PostgreSQL archive module for PG18 via PGXS.
-set -euo pipefail
+set -eu
 
 ARCHIVE_COMMIT="${ARCHIVE_COMMIT:-ce0d160b8503f98c179646e38cd24b9351ec8c0a}"
 ARCHIVE_REPO="${ARCHIVE_REPO:-https://github.com/wal-g/walg_archive}"
 SRC_DIR="${SRC_DIR:-/opt/walbench/src/walg_archive}"
 PG_CONFIG="${PG_CONFIG:-/usr/lib/postgresql/18/bin/pg_config}"
 
-if [[ $EUID -ne 0 ]]; then
+if [ "$(id -u)" -ne 0 ]; then
   echo "ERROR: must run as root (use sudo) so 'make install' succeeds." >&2
   exit 1
 fi
 
-if [[ ! -x "${PG_CONFIG}" ]]; then
+if [ ! -x "${PG_CONFIG}" ]; then
   echo "ERROR: pg_config not found at ${PG_CONFIG} (install postgresql-server-dev-18)." >&2
   exit 1
 fi
 
 # Idempotent: skip if the module is already installed for this PG.
 _pkglibdir="$("${PG_CONFIG}" --pkglibdir)"
-if [[ -z "${FORCE_REBUILD:-}" && -f "${_pkglibdir}/walg_archive.so" ]]; then
+if [ -z "${FORCE_REBUILD:-}" ] && [ -f "${_pkglibdir}/walg_archive.so" ]; then
   echo "walg_archive.so already installed at ${_pkglibdir}; skipping build (FORCE_REBUILD=1 to rebuild)."
   exit 0
 fi
@@ -27,7 +27,7 @@ fi
 echo "=== Fetching walg_archive @ ${ARCHIVE_COMMIT} ==="
 mkdir -p "${SRC_DIR}"
 cd "${SRC_DIR}"
-if [[ ! -d .git ]]; then
+if [ ! -d .git ]; then
   git init -q
   git remote add origin "${ARCHIVE_REPO}"
 fi

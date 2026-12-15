@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 #
 # pgbench_init.sh
 #
@@ -16,14 +16,14 @@
 #   CHURN_ROWS  2000000    rows seeded into wal_churn by gen_schema.sql
 #   PGBENCH_INIT_JOBS  8   parallel client jobs for pgbench load phase (-j)
 
-set -euo pipefail
+set -eu
 
 PGPORT="${PGPORT:-5432}"
 PGDATABASE="${PGDATABASE:-walbench}"
 SCALE="${SCALE:-5000}"
 CHURN_ROWS="${CHURN_ROWS:-2000000}"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SCHEMA_SQL="${SCRIPT_DIR}/gen_schema.sql"
 
 : "${PGHOST:?Set PGHOST to the SUT private IP}"
@@ -31,7 +31,7 @@ SCHEMA_SQL="${SCRIPT_DIR}/gen_schema.sql"
 
 export PGPORT
 
-if [[ ! -f "${SCHEMA_SQL}" ]]; then
+if [ ! -f "${SCHEMA_SQL}" ]; then
     echo "FATAL: schema file not found: ${SCHEMA_SQL}" >&2
     exit 1
 fi
@@ -42,7 +42,7 @@ echo "==> Target: ${PGUSER}@${PGHOST}:${PGPORT}, database '${PGDATABASE}', scale
 db_exists="$(psql -d postgres -At -c \
     "SELECT 1 FROM pg_database WHERE datname = '${PGDATABASE}'")"
 
-if [[ "${db_exists}" == "1" ]]; then
+if [ "${db_exists}" = "1" ]; then
     echo "==> Database '${PGDATABASE}' already exists; skipping createdb."
 else
     echo "==> Creating database '${PGDATABASE}'."

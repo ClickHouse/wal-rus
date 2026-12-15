@@ -1,9 +1,9 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Exercise server-side copy_within (S3 CopyObject / GCS rewriteTo) against the
 # configured object backend. Pushes a backup, copies it to a sibling prefix in
 # the SAME bucket (so copy stays server-side rather than streaming through),
 # then verifies the copy is listable. This is the only live copy_within cover.
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"

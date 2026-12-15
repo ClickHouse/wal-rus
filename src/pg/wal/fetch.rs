@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::fs;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 
 use crate::compression;
 use crate::config::Settings;
@@ -27,6 +27,13 @@ const PREFETCH_POLL_INTERVAL: Duration = Duration::from_millis(2);
 /// Abandon the wait after this many polls without the running file growing
 /// (~200 ms), presuming a dead/too-slow prefetcher (wal-g maxSizeStallTerations)
 const PREFETCH_MAX_STALLS: u32 = 100;
+/// Batch downloads into fewer blocking-pool writes
+const WRITE_BUF_CAPACITY: usize = 256 << 10;
+/// Write partial chunk after this long so slow download keeps its running file
+/// growing, half of window after which waiting wal-fetch presumes it stalled
+const WRITE_PROGRESS_INTERVAL: Duration = Duration::from_millis(
+    PREFETCH_POLL_INTERVAL.as_millis() as u64 * PREFETCH_MAX_STALLS as u64 / 2,
+);
 
 /// Whether & how to prefetch subsequent segments once the requested one is
 /// served, mirroring wal-g's injected WalPrefetcher (Regular / Daemon / Nop)
@@ -169,9 +176,43 @@ async fn stream_object_into(
         .with_context(|| format!("get {key}"))?;
     let throttled = settings.throttle_network(body);
     let decrypted = settings.decrypt(throttled);
-    let mut decoded = compression::decode(method, decrypted);
-    tokio::io::copy(&mut decoded, out).await?;
-    out.flush().await?;
+    write_decoded(compression::decode(method, decrypted), out).await
+}
+
+/// Hand owned buffer to blocking pool for write(2), tokio::fs::File would copy
+/// it into its own write-behind buffer. Single buffer, prefetch runs well ahead
+/// of replay so overlapping decode with write gains nothing
+async fn write_decoded(
+    mut decoded: impl tokio::io::AsyncRead + Unpin,
+    out: &mut fs::File,
+) -> Result<()> {
+    let mut file = out.try_clone().await?.into_std().await;
+    let mut buf = vec![0u8; WRITE_BUF_CAPACITY];
+    let mut eof = false;
+    while !eof {
+        let mut len = 0;
+        let deadline = tokio::time::Instant::now() + WRITE_PROGRESS_INTERVAL;
+        while len < buf.len() {
+            // read is cancel safe, timing out drops no data
+            match tokio::time::timeout_at(deadline, decoded.read(&mut buf[len..])).await {
+                Ok(Ok(0)) => {
+                    eof = true;
+                    break;
+                }
+                Ok(Ok(n)) => len += n,
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => break,
+            }
+        }
+        if len == 0 {
+            continue;
+        }
+        (file, buf) = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            file.write_all(&buf[..len]).map(|()| (file, buf))
+        })
+        .await??;
+    }
     out.sync_all().await?;
     Ok(())
 }
@@ -410,6 +451,33 @@ mod tests {
 
     // First 4 bytes LE: 0xD10D (PG14 page magic) clears the >= 0xD061 floor
     const VALID_MAGIC: [u8; 4] = [0x0D, 0xD1, 0x00, 0x00];
+
+    #[tokio::test]
+    async fn write_decoded_spans_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let data: Vec<u8> = (0..2 * WRITE_BUF_CAPACITY + 7).map(|i| i as u8).collect();
+        let mut out = fs::File::create(&path).await.unwrap();
+        write_decoded(&data[..], &mut out).await.unwrap();
+        assert_eq!(fs::read(&path).await.unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn slow_stream_grows_file_before_chunk_fills() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("running");
+        let mut out = fs::File::create(&path).await.unwrap();
+        let (mut tx, rx) = tokio::io::duplex(64 << 10);
+        let writer = tokio::spawn(async move { write_decoded(rx, &mut out).await });
+        tx.write_all(&[1; 4096]).await.unwrap();
+        tokio::time::sleep(WRITE_PROGRESS_INTERVAL * 3).await;
+        assert_eq!(fs::metadata(&path).await.unwrap().len(), 4096);
+        tx.write_all(&[2; 100]).await.unwrap();
+        drop(tx);
+        writer.await.unwrap().unwrap();
+        assert_eq!(fs::metadata(&path).await.unwrap().len(), 4196);
+    }
 
     #[tokio::test]
     async fn magic_check_accepts_and_rejects() {

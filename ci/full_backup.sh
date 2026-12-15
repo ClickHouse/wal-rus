@@ -1,8 +1,8 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Mirror of wal-g docker/pg_tests/scripts/tests/test_functions/test_full_backup.sh
 # Full archive + backup-push + backup-fetch + WAL replay roundtrip with walrus only.
 
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"

@@ -1,8 +1,8 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Cross-tool lzma container interop. wal-g uses xz/lzma; this asserts the
 # on-disk format is identical in both directions. Forward: walrus writes lzma,
 # wal-g restores. Reverse: wal-g writes lzma, walrus restores.
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"

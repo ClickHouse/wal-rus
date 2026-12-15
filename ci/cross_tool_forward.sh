@@ -1,10 +1,10 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Forward bucket interop: walrus writes the backup, wal-g reads it.
 # Adapted from scripts/vm-cross-tool.sh; mirrors wal-g's
 # pg_wale_compatibility_test pattern of "different tool restores, identical
 # PG boots".
 
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"

@@ -1,9 +1,9 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Client certificate auth (mutual TLS) over a replication connection. PG's `cert`
 # hba method demands a client cert whose CN maps to the PG user; walrus presents
 # it from PGSSLCERT/PGSSLKEY. Asserts: a valid client cert succeeds; omitting it
 # fails closed; a cert signed by an untrusted CA is rejected by the server.
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"
@@ -21,10 +21,11 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
 # Server cert with SAN=127.0.0.1 so verify-full passes against the IP
 openssl req -newkey rsa:2048 -nodes \
     -keyout "$CERTS/server.key" -out "$CERTS/server.csr" -subj '/CN=127.0.0.1'
+printf 'subjectAltName=IP:127.0.0.1\n' >"$CERTS/server.ext"
 openssl x509 -req -in "$CERTS/server.csr" \
     -CA "$CERTS/ca.crt" -CAkey "$CERTS/ca.key" -CAcreateserial \
     -out "$CERTS/server.crt" -days 2 \
-    -extfile <(printf 'subjectAltName=IP:127.0.0.1\n')
+    -extfile "$CERTS/server.ext"
 chmod 600 "$CERTS/server.key"
 
 # client extensions force an X.509 v3 cert: webpki (rustls client auth) rejects
@@ -33,6 +34,7 @@ chmod 600 "$CERTS/server.key"
 CLIENT_EXT='basicConstraints=CA:FALSE
 keyUsage=digitalSignature
 extendedKeyUsage=clientAuth'
+printf '%s\n' "$CLIENT_EXT" >"$CERTS/client.ext"
 
 # Client cert CN must equal the PG role the `cert` method maps to (our PGUSER)
 openssl req -newkey rsa:2048 -nodes \
@@ -40,7 +42,7 @@ openssl req -newkey rsa:2048 -nodes \
 openssl x509 -req -in "$CERTS/client.csr" \
     -CA "$CERTS/ca.crt" -CAkey "$CERTS/ca.key" -CAcreateserial \
     -out "$CERTS/client.crt" -days 2 \
-    -extfile <(printf '%s\n' "$CLIENT_EXT")
+    -extfile "$CERTS/client.ext"
 chmod 600 "$CERTS/client.key"
 
 # Rogue client cert: same CN, signed by the untrusted CA
@@ -49,7 +51,7 @@ openssl req -newkey rsa:2048 -nodes \
 openssl x509 -req -in "$CERTS/rogue.csr" \
     -CA "$CERTS/rogue-ca.crt" -CAkey "$CERTS/rogue-ca.key" -CAcreateserial \
     -out "$CERTS/rogue.crt" -days 2 \
-    -extfile <(printf '%s\n' "$CLIENT_EXT")
+    -extfile "$CERTS/client.ext"
 chmod 600 "$CERTS/rogue.key"
 
 pg_initdb

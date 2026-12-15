@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Boot a replication-enabled trust cluster and run the passed command with the
 # cluster's PG* env exported. Drives the pg-vm-test CI lane:
 #
@@ -6,7 +6,7 @@
 #
 # tests/vm_live.rs connects over the unix socket (PGHOST), trust auth, no TLS.
 # lib.sh's EXIT trap stops the cluster; we don't exec so the trap still fires.
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"

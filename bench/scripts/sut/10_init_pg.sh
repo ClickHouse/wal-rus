@@ -1,6 +1,6 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Initialize PG18 cluster and benchmark config
-set -euo pipefail
+set -eu
 
 PGDATA="${PGDATA:-/dat/18/data}"
 PGBIN="${PGBIN:-/usr/lib/postgresql/18/bin}"
@@ -8,17 +8,17 @@ PGBIN="${PGBIN:-/usr/lib/postgresql/18/bin}"
 DRIVER_CIDR="${DRIVER_CIDR:-}"
 PG_LOG="${PG_LOG:-/dat/18/pg.log}"
 
-if [[ $EUID -ne 0 ]]; then
+if [ "$(id -u)" -ne 0 ]; then
   echo "ERROR: must run as root (use sudo); it drops to 'postgres' internally." >&2
   exit 1
 fi
 
-if [[ -z "${DRIVER_CIDR}" ]]; then
+if [ -z "${DRIVER_CIDR}" ]; then
   echo "ERROR: DRIVER_CIDR is required (e.g. DRIVER_CIDR=10.0.0.0/24)." >&2
   exit 1
 fi
 
-if [[ ! -x "${PGBIN}/initdb" ]]; then
+if [ ! -x "${PGBIN}/initdb" ]; then
   echo "ERROR: initdb not found at ${PGBIN}/initdb." >&2
   exit 1
 fi
@@ -33,7 +33,7 @@ fi
 install -d -o postgres -g postgres -m 0750 "$(dirname "${PGDATA}")"
 
 echo "=== initdb (if needed) at ${PGDATA} ==="
-if [[ -f "${PGDATA}/PG_VERSION" ]]; then
+if [ -f "${PGDATA}/PG_VERSION" ]; then
   echo "Cluster already initialized; skipping initdb."
 else
   sudo -u postgres "${PGBIN}/initdb" -D "${PGDATA}" --data-checksums

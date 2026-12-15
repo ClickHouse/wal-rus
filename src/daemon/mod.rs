@@ -6,7 +6,7 @@
 //! Protocol per message: 1 byte type, 2 byte big-endian length (includes the
 //! 3-byte header), then optional argument body. Arg body for >=2 args is:
 //! 1 byte arg-count, then per-arg [u16 BE length, bytes]. With 1 arg the body
-//! is the raw arg bytes.
+//! is the raw arg bytes. Replies are a bare type byte with no length
 
 pub mod client;
 pub mod protocol;
@@ -27,7 +27,7 @@ use crate::config::Settings;
 use crate::pg::wal;
 use crate::storage::DynStorage;
 
-use protocol::{MessageType, parse_args, read_message, write_message};
+use protocol::{MessageType, parse_args, read_message};
 use uploader::Uploader;
 
 /// pg_wal lives directly under PGDATA; archive_command passes a bare segment
@@ -131,7 +131,7 @@ async fn handle_conn(mut stream: UnixStream, daemon: Arc<Daemon>) -> Result<()> 
             tracing::error!("op {msg_type:?} failed: {e:#}");
             MessageType::Error
         });
-        write_message(&mut stream, resp, &[]).await?;
+        stream.write_u8(resp as u8).await?;
         // wal-g's ProcessConnection closes on any handler error and after the
         // terminal WalPush/WalFetch; only a successful Check loops for more
         if errored || matches!(msg_type, MessageType::WalPush | MessageType::WalFetch) {

@@ -1,8 +1,8 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Adapted from wal-g's backup-show pattern: verifies that backup-show emits a
 # parseable sentinel for an existing backup (plain + JSON formats).
 
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"

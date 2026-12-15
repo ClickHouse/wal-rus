@@ -97,7 +97,7 @@ cp config.env.example config.env      # fill BUCKET, AWS keys, PGUSER/PGPASSWORD
 sudo ./setup.sh                        # SKIP_MOUNT=1 sudo ./setup.sh  if /dat already exists
 
 # 2. confirm the active daemon archives to S3
-bash scripts/sut/40_smoke_test.sh
+sh scripts/sut/40_smoke_test.sh
 
 # 3. seed the bench DB once (shared across cells; large at full scale)
 set -a; . ./config.env; set +a

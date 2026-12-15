@@ -1,6 +1,7 @@
 //! Wire format for wal-g daemon socket
 //!
-//! Header: 1 byte type, 2 byte big-endian length (covering header + body, so body=len-3)
+//! Request header: 1 byte type, 2 byte big-endian length (covering header + body, so body=len-3)
+//! Reply: 1 byte type, no length
 //! Body interpretation depends on type and arg count, see daemon/mod.rs
 
 use anyhow::{Result, anyhow, bail};

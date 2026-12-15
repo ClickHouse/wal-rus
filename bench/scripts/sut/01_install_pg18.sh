@@ -1,6 +1,6 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Install PG18, build deps, Go, and Rust
-set -euo pipefail
+set -eu
 
 GO_VERSION="${GO_VERSION:-1.27.5}"
 RUST_VERSION="${RUST_VERSION:-stable}"
@@ -9,7 +9,7 @@ GO_URL="https://go.dev/dl/${GO_TARBALL}"
 # User owning cargo toolchain
 BUILD_USER="${BUILD_USER:-${SUDO_USER:-ubuntu}}"
 
-if [[ $EUID -ne 0 ]]; then
+if [ "$(id -u)" -ne 0 ]; then
   echo "ERROR: must run as root (use sudo)." >&2
   exit 1
 fi
@@ -18,11 +18,10 @@ export DEBIAN_FRONTEND=noninteractive
 
 echo "=== Adding PGDG apt repository ==="
 apt-get update -qq
-apt-get install -y wget gnupg lsb-release ca-certificates
+apt-get install -y curl lsb-release ca-certificates
 install -d -m 0755 /usr/share/keyrings
-wget --quiet -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc \
-  | gpg --dearmor --batch --yes -o /usr/share/keyrings/pgdg.gpg
-echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+curl -fsSL -o /usr/share/keyrings/pgdg.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+echo "deb [signed-by=/usr/share/keyrings/pgdg.asc] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
   > /etc/apt/sources.list.d/pgdg.list
 
 echo "=== Installing PostgreSQL 18 and build dependencies ==="
@@ -41,7 +40,7 @@ apt-get install -y \
   unzip
 
 echo "=== Enabling sysstat data collection (pidstat) ==="
-if [[ -f /etc/default/sysstat ]]; then
+if [ -f /etc/default/sysstat ]; then
   sed -i 's/^ENABLED=.*/ENABLED="true"/' /etc/default/sysstat || true
 fi
 systemctl enable --now sysstat 2>/dev/null || true
@@ -57,7 +56,7 @@ fi
 aws --version
 
 echo "=== Installing Go ${GO_VERSION} to /usr/local/go ==="
-if [[ ! -x /usr/local/go/bin/go ]] || ! /usr/local/go/bin/go version | grep -q "go${GO_VERSION}"; then
+if [ ! -x /usr/local/go/bin/go ] || ! /usr/local/go/bin/go version | grep -q "go${GO_VERSION}"; then
   tmp="$(mktemp -d)"
   curl -fsSL "${GO_URL}" -o "${tmp}/${GO_TARBALL}"
   rm -rf /usr/local/go
@@ -77,21 +76,21 @@ if ! id "${BUILD_USER}" >/dev/null 2>&1; then
   exit 1
 fi
 build_home="$(getent passwd "${BUILD_USER}" | cut -d: -f6)"
-if [[ -z "${build_home}" ]]; then
+if [ -z "${build_home}" ]; then
   echo "ERROR: cannot resolve home directory for ${BUILD_USER}." >&2
   exit 1
 fi
 
-if [[ ! -x "${build_home}/.cargo/bin/cargo" ]]; then
-  sudo -u "${BUILD_USER}" -H bash -c \
+if [ ! -x "${build_home}/.cargo/bin/cargo" ]; then
+  sudo -u "${BUILD_USER}" -H sh -c \
     "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
        | sh -s -- -y --default-toolchain ${RUST_VERSION} --profile minimal"
 else
-  sudo -u "${BUILD_USER}" -H bash -c \
+  sudo -u "${BUILD_USER}" -H sh -c \
     "${build_home}/.cargo/bin/rustup toolchain install ${RUST_VERSION} --profile minimal && \
      ${build_home}/.cargo/bin/rustup default ${RUST_VERSION}"
 fi
-sudo -u "${BUILD_USER}" -H bash -c "${build_home}/.cargo/bin/rustc --version"
+sudo -u "${BUILD_USER}" -H sh -c "${build_home}/.cargo/bin/rustc --version"
 
 echo "Done. PostgreSQL 18, Go ${GO_VERSION}, Rust ${RUST_VERSION} installed."
 /usr/lib/postgresql/18/bin/pg_config --version

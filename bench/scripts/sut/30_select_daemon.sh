@@ -1,16 +1,16 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Select one archive daemon
 #
 # Usage: sudo ./30_select_daemon.sh walg|walrus
-set -euo pipefail
+set -eu
 
 CHOICE="${1:-}"
 SOCKET="${SOCKET:-/tmp/wal-g}"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WALG_UNIT="wal-g.service"
 WALRUS_UNIT="walrus.service"
 
-if [[ $EUID -ne 0 ]]; then
+if [ "$(id -u)" -ne 0 ]; then
   echo "ERROR: must run as root (use sudo) to control systemd." >&2
   exit 1
 fi
@@ -41,12 +41,12 @@ systemctl start "${chosen_unit}"
 
 echo "=== Waiting for socket ${SOCKET} ==="
 for _ in $(seq 1 30); do
-  if [[ -S "${SOCKET}" ]]; then
+  if [ -S "${SOCKET}" ]; then
     break
   fi
   sleep 0.5
 done
-if [[ ! -S "${SOCKET}" ]]; then
+if [ ! -S "${SOCKET}" ]; then
   echo "ERROR: socket ${SOCKET} did not appear; recent logs:" >&2
   systemctl status "${chosen_unit}" --no-pager || true
   journalctl -u "${chosen_unit}" -n 30 --no-pager || true
@@ -55,7 +55,7 @@ fi
 
 # archive_command must use chosen tool's own daemon client
 PGDATA_DIR="/dat/18/data"
-if [[ "${CHOICE}" == "walg" ]]; then
+if [ "${CHOICE}" = "walg" ]; then
   archive_cmd="/usr/bin/walg-daemon-client ${SOCKET} wal-push %f"
 else
   archive_cmd="/usr/local/bin/walrus daemon-client --socket ${SOCKET} wal-push ${PGDATA_DIR}/%p"

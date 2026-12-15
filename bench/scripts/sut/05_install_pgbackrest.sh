@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Install pgBackRest and configure async archive-push
 #
 # Uses env static keys off-AWS, otherwise pgBackRest IMDS auth
@@ -6,7 +6,7 @@
 # Usage:
 #   BUCKET=my-bucket [UPLOAD_CONCURRENCY=4] sudo ./05_install_pgbackrest.sh
 #   or: sudo ./05_install_pgbackrest.sh <BUCKET> [UPLOAD_CONCURRENCY]
-set -euo pipefail
+set -eu
 
 BUCKET="${BUCKET:-${1:-}}"
 UPLOAD_CONCURRENCY="${UPLOAD_CONCURRENCY:-${2:-4}}"
@@ -21,11 +21,11 @@ CONF="${CONF_DIR}/pgbackrest.conf"
 SPOOL_PATH="${PGBACKREST_SPOOL_PATH:-/dat/pgbackrest/spool}"
 LOG_PATH="${PGBACKREST_LOG_PATH:-/dat/pgbackrest/log}"
 
-if [[ $EUID -ne 0 ]]; then
+if [ "$(id -u)" -ne 0 ]; then
   echo "ERROR: must run as root (use sudo) to apt-install + write ${CONF}." >&2
   exit 1
 fi
-if [[ -z "${BUCKET}" ]]; then
+if [ -z "${BUCKET}" ]; then
   echo "ERROR: BUCKET is required (env BUCKET=... or first positional arg)." >&2
   exit 1
 fi
@@ -45,12 +45,12 @@ install -d -o postgres -g postgres -m 0750 "${SPOOL_PATH}"
 install -d -o postgres -g postgres -m 0750 "${LOG_PATH}"
 
 # Static keys from env off-AWS, otherwise IMDS
-if [[ -n "${AWS_ACCESS_KEY_ID:-}" && -n "${AWS_SECRET_ACCESS_KEY:-}" ]]; then
+if [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ]; then
   echo "=== pgbackrest S3 auth: shared (static keys from environment) ==="
   S3_AUTH="repo1-s3-key-type=shared
 repo1-s3-key=${AWS_ACCESS_KEY_ID}
 repo1-s3-key-secret=${AWS_SECRET_ACCESS_KEY}"
-  [[ -n "${AWS_SESSION_TOKEN:-}" ]] && S3_AUTH="${S3_AUTH}
+  [ -n "${AWS_SESSION_TOKEN:-}" ] && S3_AUTH="${S3_AUTH}
 repo1-s3-token=${AWS_SESSION_TOKEN}"
 else
   echo "=== pgbackrest S3 auth: auto (EC2 instance-profile via IMDS) ==="

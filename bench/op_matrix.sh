@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 #
 # op_matrix.sh [RUN_ID]
 #
@@ -14,28 +14,28 @@
 # Override OPS / TOOLS via env
 #
 # backup-delta-chain is opt-in: OPS="backup-delta-chain"
-set -euo pipefail
+set -eu
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" >/dev/null 2>&1 && pwd)"
 RUN_ID="${1:-${RUN_ID:-r1}}"
-read -r -a OPS <<< "${OPS:-backup-send backup-fetch backup-delta backup-delta-sidecar backup-delta-summaries wal-receive}"
-read -r -a TOOLS <<< "${TOOLS:-pgbackrest walg walrus}"
+OPS="${OPS:-backup-send backup-fetch backup-delta backup-delta-sidecar backup-delta-summaries wal-receive}"
+TOOLS="${TOOLS:-pgbackrest walg walrus}"
 
 log() { printf '[op-matrix %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 
-log "start: run_id=${RUN_ID} ops='${OPS[*]}' tools='${TOOLS[*]}'"
+log "start: run_id=${RUN_ID} ops='${OPS}' tools='${TOOLS}'"
 
-for op in "${OPS[@]}"; do
-  for tool in "${TOOLS[@]}"; do
-    if [[ "${op}" == "wal-receive" && "${tool}" == "pgbackrest" ]]; then
+for op in ${OPS}; do
+  for tool in ${TOOLS}; do
+    if [ "${op}" = "wal-receive" ] && [ "${tool}" = "pgbackrest" ]; then
       log "skip ${op}/${tool} (no equivalent)"
       continue
     fi
-    if [[ "${op}" == "backup-delta-summaries" && "${tool}" != "walrus" ]]; then
+    if [ "${op}" = "backup-delta-summaries" ] && [ "${tool}" != "walrus" ]; then
       log "skip ${op}/${tool} (walrus-only)"
       continue
     fi
-    if [[ "${op}" == "backup-delta-sidecar" && "${tool}" == "pgbackrest" ]]; then
+    if [ "${op}" = "backup-delta-sidecar" ] && [ "${tool}" = "pgbackrest" ]; then
       log "skip ${op}/${tool} (no WALG_USE_WAL_DELTA peer)"
       continue
     fi

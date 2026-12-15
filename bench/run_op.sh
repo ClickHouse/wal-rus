@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 #
 # run_op.sh OP TOOL RUN_ID
 #
@@ -50,15 +50,15 @@
 #
 # Assumes setup + seeded DB, backup-fetch needs prior compatible backup-send
 # Run as normal user, sudo handles root steps
-set -euo pipefail
+set -eu
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" >/dev/null 2>&1 && pwd)"
 LOG_TAG=op
 # shellcheck source=scripts/lib.sh
 . "${SCRIPT_DIR}/scripts/lib.sh"
 load_config
 
-if [[ $# -ne 3 ]]; then
+if [ $# -ne 3 ]; then
   echo "usage: $0 <backup-send|backup-fetch|backup-delta|backup-delta-sidecar|backup-delta-summaries|backup-delta-chain|wal-receive> <walrus|walg|pgbackrest> <run_id>" >&2
   exit 2
 fi
@@ -74,30 +74,30 @@ case "${TOOL}" in
   walrus|walg|pgbackrest) ;;
   *) echo "error: TOOL must be walrus|walg|pgbackrest, got '${TOOL}'" >&2; exit 2 ;;
 esac
-if [[ "${OP}" == "wal-receive" && "${TOOL}" == "pgbackrest" ]]; then
+if [ "${OP}" = "wal-receive" ] && [ "${TOOL}" = "pgbackrest" ]; then
   echo "error: pgbackrest has no wal-receive equivalent (skip this cell)" >&2
   exit 2
 fi
 # WAL-summary delta is walrus-only
-if [[ "${OP}" == "backup-delta-summaries" && "${TOOL}" != "walrus" ]]; then
+if [ "${OP}" = "backup-delta-summaries" ] && [ "${TOOL}" != "walrus" ]; then
   echo "error: backup-delta-summaries is walrus-only (skip this cell)" >&2
   exit 2
 fi
 # WALG_USE_WAL_DELTA has no pgbackrest peer
-if [[ "${OP}" == "backup-delta-sidecar" && "${TOOL}" == "pgbackrest" ]]; then
+if [ "${OP}" = "backup-delta-sidecar" ] && [ "${TOOL}" = "pgbackrest" ]; then
   echo "error: backup-delta-sidecar has no pgbackrest equivalent (skip this cell)" >&2
   exit 2
 fi
 
 # Single-delta ops churn once, then push once
 IS_DELTA=0
-[[ "${OP}" == "backup-delta" || "${OP}" == "backup-delta-sidecar" || "${OP}" == "backup-delta-summaries" ]] && IS_DELTA=1
+case "${OP}" in backup-delta|backup-delta-sidecar|backup-delta-summaries) IS_DELTA=1 ;; esac
 # Sidecar variant records <group>_delta during churn
 USE_WAL_DELTA=""
-[[ "${OP}" == "backup-delta-sidecar" ]] && USE_WAL_DELTA=1
+[ "${OP}" = "backup-delta-sidecar" ] && USE_WAL_DELTA=1
 # Chain op churns + pushes inside timed loop
 IS_CHAIN=0
-[[ "${OP}" == "backup-delta-chain" ]] && IS_CHAIN=1
+[ "${OP}" = "backup-delta-chain" ] && IS_CHAIN=1
 
 # Backup-push needs live archiver, pg_backup_stop waits for WAL archival
 # backup-fetch (restore) and wal-receive need no archiver.
@@ -139,7 +139,7 @@ case "${TOOL}" in
   walg)   COMM="wal-g" ;;
   pgbackrest) COMM="pgbackrest" ;;
 esac
-if [[ "${TOOL}" == "pgbackrest" ]]; then
+if [ "${TOOL}" = "pgbackrest" ]; then
   INV_PREFIX="s3://${BUCKET}${PGBACKREST_REPO_PATH}"
 else
   INV_PREFIX="${WALG_PREFIX}"
@@ -147,7 +147,7 @@ fi
 
 # Run walrus/wal-g as postgres with daemon env
 run_tool() {
-  sudo -u postgres bash -c '
+  sudo -u postgres sh -c '
     set -a
     . /etc/postgresql/wal-g.env
     set +a
@@ -163,15 +163,22 @@ lsn_bytes() {
 
 # Total stored bytes under tool S3 prefix
 inv_size() {
-  sudo aws s3 ls --recursive --summarize "${INV_PREFIX}/" --region "${AWS_REGION}" 2>/dev/null \
-    | awk '/Total Size:/ {print $3}' | tail -1
+  inv="$(sudo aws s3 ls --recursive --summarize "${INV_PREFIX}/" --region "${AWS_REGION}" 2>/dev/null)"
+  printf '%s\n' "${inv}" | awk '/Total Size:/ {print $3}' | tail -1
 }
+
+# Churn burst for $1 seconds
+run_burst() (
+  [ -z "${BURST_WORKERS:-}" ] || export WORKERS="${BURST_WORKERS}"
+  PGHOST="${PGHOST_DRIVER}" PGUSER="${PGUSER}" PGPASSWORD="${PGPASSWORD}" \
+    DURATION="$1" CHURN_ROWS="${CHURN_ROWS:-2000000}" \
+    sh "${SCRIPT_DIR}/scripts/driver/workload_burst.sh"
+)
 
 # Verify parent full under tool prefix
 # Without one, backup-push silently emits full backup
 assert_delta_parent() {
-  local roots
-  if [[ "${TOOL}" == "pgbackrest" ]]; then
+  if [ "${TOOL}" = "pgbackrest" ]; then
     # Full backup-set dirs end in F/, incr dirs end in I/
     roots="$(sudo aws s3 ls "s3://${BUCKET}${PGBACKREST_REPO_PATH}/backup/${PGBACKREST_STANZA}/" \
       --region "${AWS_REGION}" 2>/dev/null | awk '/ PRE / && /F\/$/ {n++} END{print n+0}')"
@@ -180,7 +187,7 @@ assert_delta_parent() {
     roots="$(sudo aws s3 ls "${WALG_PREFIX}/basebackups_005/" \
       --region "${AWS_REGION}" 2>/dev/null | awk '/ PRE base_/ && !/_D_/ {n++} END{print n+0}')"
   fi
-  if [[ "${roots:-0}" -eq 0 ]]; then
+  if [ "${roots:-0}" -eq 0 ]; then
     echo "error: no parent full under ${INV_PREFIX} after take_parent_full (the --full push may have failed)" >&2
     echo "       (a delta with no parent silently becomes a full, corrupting the measurement)" >&2
     exit 1
@@ -202,7 +209,7 @@ take_parent_full() {
 }
 
 # --- pre-flight: DB seeded? (backup-send + wal-receive need a populated DB) ---
-[[ "${OP}" == "backup-fetch" ]] || require_seeded
+[ "${OP}" = "backup-fetch" ] || require_seeded
 
 log "op=${OP} tool=${TOOL} run_id=${RUN_ID} concurrency=${UPLOAD_CONCURRENCY}"
 CHECKPOINT_BEFORE_WORKLOAD=0
@@ -210,19 +217,19 @@ CHECKPOINT_BEFORE_WORKLOAD=0
 # --- step 1: tool config -----------------------------------------------------
 # Stop daemons before proc-match sampling and archive selection
 run_root <<'REMOTE'
-set -euo pipefail
+set -eu
 systemctl stop wal-g.service walrus.service 2>/dev/null || true
 rm -f /tmp/wal-g
 REMOTE
 
-if [[ "${TOOL}" == "pgbackrest" ]]; then
+if [ "${TOOL}" = "pgbackrest" ]; then
   log "configuring pgbackrest (stanza=${PGBACKREST_STANZA}, process-max=${UPLOAD_CONCURRENCY})"
   run_root "${UPLOAD_CONCURRENCY}" "${PGBACKREST_STANZA}" "${PGDATA_DIR}" "${PGBIN}" \
     "${OP}" "${PGBACKREST_REPO_PATH}" <<'REMOTE'
-set -euo pipefail
+set -eu
 CONCURRENCY="$1"; STANZA="$2"; PGDATA_DIR="$3"; PGBIN="$4"; OP="$5"; REPO_PATH="$6"
 CONF="/etc/pgbackrest/pgbackrest.conf"
-[[ -f "${CONF}" ]] || { echo "error: ${CONF} missing (run 05_install_pgbackrest.sh)" >&2; exit 1; }
+[ -f "${CONF}" ] || { echo "error: ${CONF} missing (run 05_install_pgbackrest.sh)" >&2; exit 1; }
 sed -i -E "s/^process-max=.*/process-max=${CONCURRENCY}/" "${CONF}"
 if grep -qE '^repo1-path=' "${CONF}"; then
   sed -i -E "s#^repo1-path=.*#repo1-path=${REPO_PATH}#" "${CONF}"
@@ -234,7 +241,7 @@ echo "repo1-path -> $(grep -E '^repo1-path=' "${CONF}")"
 sudo -u postgres pgbackrest --stanza="${STANZA}" stanza-create || true
 
 # pgbackrest backup needs archive_command live, restore reads repo only
-if [[ "${OP}" == "backup-send" || "${OP}" == "backup-delta" || "${OP}" == "backup-delta-chain" ]]; then
+if [ "${OP}" = "backup-send" ] || [ "${OP}" = "backup-delta" ] || [ "${OP}" = "backup-delta-chain" ]; then
   ARCHIVE_CMD="pgbackrest --stanza=${STANZA} archive-push %p"
   sudo -u postgres "${PGBIN}/psql" -p 5432 -tA \
     -c "ALTER SYSTEM SET archive_library = '';" \
@@ -245,7 +252,7 @@ if [[ "${OP}" == "backup-send" || "${OP}" == "backup-delta" || "${OP}" == "backu
     echo "warning: pgbackrest check non-zero" >&2
 fi
 REMOTE
-  [[ "${NEEDS_ARCHIVE}" -eq 1 ]] && { log "pre-drain leftover backlog"; drain_backlog 10 300; }
+  [ "${NEEDS_ARCHIVE}" -eq 1 ] && { log "pre-drain leftover backlog"; drain_backlog 10 300; }
 else
   log "writing /etc/postgresql/wal-g.env for ${TOOL}"
   # Pin ENV_FILE so sudo -E cannot redirect env output to config file
@@ -256,24 +263,24 @@ else
     WALG_USE_WAL_DELTA="${USE_WAL_DELTA}" \
     AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-}" AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-}" \
     AWS_SESSION_TOKEN="${AWS_SESSION_TOKEN:-}" \
-    sudo -E bash "${SCRIPT_DIR}/scripts/sut/11_write_walg_env.sh"
+    sudo -E sh "${SCRIPT_DIR}/scripts/sut/11_write_walg_env.sh"
 
   # backup-push needs live tool archiver; fetch/receive do not
-  if [[ "${NEEDS_ARCHIVE}" -eq 1 ]]; then
+  if [ "${NEEDS_ARCHIVE}" -eq 1 ]; then
     log "starting ${TOOL} archive daemon (backup-push waits on WAL archival at stop)"
-    sudo bash "${SCRIPT_DIR}/scripts/sut/30_select_daemon.sh" "${TOOL}"
+    sudo sh "${SCRIPT_DIR}/scripts/sut/30_select_daemon.sh" "${TOOL}"
     drain_backlog 10 300
   fi
 fi
 
-if [[ "${OP}" == "backup-send" || "${OP}" == "wal-receive" ]]; then
+if [ "${OP}" = "backup-send" ] || [ "${OP}" = "wal-receive" ]; then
   log "checkpoint before measured ${OP}"
   checkpoint_pg
   CHECKPOINT_BEFORE_WORKLOAD=1
 fi
 
 # Delta/chain ops take parent full inside current tool prefix
-if [[ "${IS_DELTA}" -eq 1 || "${IS_CHAIN}" -eq 1 ]]; then
+if [ "${IS_DELTA}" -eq 1 ] || [ "${IS_CHAIN}" -eq 1 ]; then
   take_parent_full
   assert_delta_parent
 fi
@@ -281,15 +288,12 @@ fi
 # --- step 1b: delta prep, churn between parent full and delta push ------------
 # Default delta map reads archived WAL, so drain churn WAL before push
 # Summaries path still archives churn so pg_wal can recycle
-if [[ "${IS_DELTA}" -eq 1 ]]; then
+if [ "${IS_DELTA}" -eq 1 ]; then
   log "delta-prep: checkpoint before churn"
   checkpoint_pg
   CHECKPOINT_BEFORE_WORKLOAD=1
   log "delta-prep: churn ${DELTA_CHURN_SECONDS}s (dirties pages for the delta)"
-  CH_ENV=(PGHOST="${PGHOST_DRIVER}" PGUSER="${PGUSER}" PGPASSWORD="${PGPASSWORD}"
-    DURATION="${DELTA_CHURN_SECONDS}" CHURN_ROWS="${CHURN_ROWS:-2000000}")
-  [[ -n "${BURST_WORKERS:-}" ]] && CH_ENV+=("WORKERS=${BURST_WORKERS}")
-  if ! env "${CH_ENV[@]}" bash "${SCRIPT_DIR}/scripts/driver/workload_burst.sh"; then
+  if ! run_burst "${DELTA_CHURN_SECONDS}"; then
     mark_invalid "delta-prep churn degraded (weaker dirtying -> non-comparable delta)"
   fi
 
@@ -329,7 +333,7 @@ case "${OP}" in
     esac
     # bytes processed = inventory growth, compressed
     inv_after="$(inv_size)"; inv_after="${inv_after:-0}"
-    BYTES=$(( inv_after - inv_before )); (( BYTES < 0 )) && BYTES=0
+    BYTES=$(( inv_after - inv_before )); [ "${BYTES}" -lt 0 ] && BYTES=0
     ;;
   backup-delta-summaries)
     inv_before="$(inv_size)"; inv_before="${inv_before:-0}"
@@ -338,7 +342,7 @@ case "${OP}" in
       WALG_DELTA_ORIGIN="${DELTA_ORIGIN}" \
       "${WALRUS_BIN}" backup-push "${PGDATA_DIR}" --delta-from-wal-summaries
     inv_after="$(inv_size)"; inv_after="${inv_after:-0}"
-    BYTES=$(( inv_after - inv_before )); (( BYTES < 0 )) && BYTES=0
+    BYTES=$(( inv_after - inv_before )); [ "${BYTES}" -lt 0 ] && BYTES=0
     ;;
   backup-delta-chain)
     # Each delta extends prior one; count pushed delta bytes, not inter-step WAL
@@ -347,14 +351,11 @@ case "${OP}" in
     push_s_total=0
     chain_rows=""
     log "delta chain: ${DELTA_MAX_STEPS} steps (origin=LATEST, cap WALG_DELTA_MAX_STEPS=${DELTA_MAX_STEPS}) -> ${INV_PREFIX}"
-    for ((i=1; i<=DELTA_MAX_STEPS; i++)); do
+    for i in $(seq 1 "${DELTA_MAX_STEPS}"); do
       log "chain step ${i}/${DELTA_MAX_STEPS}: checkpoint + churn ${DELTA_CHURN_SECONDS}s"
       checkpoint_pg
       CHECKPOINT_BEFORE_WORKLOAD=1
-      CH_ENV=(PGHOST="${PGHOST_DRIVER}" PGUSER="${PGUSER}" PGPASSWORD="${PGPASSWORD}"
-        DURATION="${DELTA_CHURN_SECONDS}" CHURN_ROWS="${CHURN_ROWS:-2000000}")
-      [[ -n "${BURST_WORKERS:-}" ]] && CH_ENV+=("WORKERS=${BURST_WORKERS}")
-      if ! env "${CH_ENV[@]}" bash "${SCRIPT_DIR}/scripts/driver/workload_burst.sh"; then
+      if ! run_burst "${DELTA_CHURN_SECONDS}"; then
         mark_invalid "chain step ${i} churn degraded (non-comparable delta)"
       fi
       drain_backlog 5 600
@@ -369,18 +370,19 @@ case "${OP}" in
       esac
       step_t1="$(date +%s.%N)"
       step_after="$(inv_size)"; step_after="${step_after:-0}"
-      step_bytes=$(( step_after - step_before )); (( step_bytes < 0 )) && step_bytes=0
+      step_bytes=$(( step_after - step_before )); [ "${step_bytes}" -lt 0 ] && step_bytes=0
       step_s="$(awk -v a="${step_t0}" -v b="${step_t1}" 'BEGIN{printf "%.3f", b-a}')"
       step_mbps="$(awk -v by="${step_bytes}" -v s="${step_s}" 'BEGIN{printf "%.2f",(s>0)?by/1e6/s:0}')"
       push_s_total="$(awk -v a="${push_s_total}" -v b="${step_s}" 'BEGIN{printf "%.3f", a+b}')"
       BYTES=$(( BYTES + step_bytes ))
       log "chain step ${i}: elapsed=${step_s}s delta=${step_bytes} B (${step_mbps} MB/s)"
-      chain_rows+="step=${i} elapsed_s=${step_s} bytes=${step_bytes} mb_s=${step_mbps}"$'\n'
+      chain_rows="${chain_rows}step=${i} elapsed_s=${step_s} bytes=${step_bytes} mb_s=${step_mbps}
+"
     done
 
     log "chain restore: backup-fetch LATEST (walks full + ${DELTA_MAX_STEPS} deltas) -> ${RESTORE_DIR}"
     run_root "${RESTORE_DIR}" <<'REMOTE'
-set -euo pipefail
+set -eu
 RESTORE_DIR="$1"
 rm -rf "${RESTORE_DIR}"
 install -d -o postgres -g postgres "${RESTORE_DIR}"
@@ -401,7 +403,7 @@ REMOTE
 
     run_root "${CHAIN_METRICS}" "${TOOL}" "${RUN_ID}" "${DELTA_MAX_STEPS}" \
       "${push_s_total}" "${BYTES}" "${restore_s}" "${restore_bytes}" "${chain_rows}" <<'REMOTE'
-set -euo pipefail
+set -eu
 CHAIN_METRICS="$1"; TOOL="$2"; RUN_ID="$3"; STEPS="$4"; PUSH_S_TOTAL="$5"
 TOTAL_BYTES="$6"; RESTORE_S="$7"; RESTORE_BYTES="$8"; ROWS="$9"
 {
@@ -423,7 +425,7 @@ REMOTE
   backup-fetch)
     log "restore LATEST -> ${RESTORE_DIR}"
     run_root "${RESTORE_DIR}" <<'REMOTE'
-set -euo pipefail
+set -eu
 RESTORE_DIR="$1"
 rm -rf "${RESTORE_DIR}"
 install -d -o postgres -g postgres "${RESTORE_DIR}"
@@ -443,23 +445,23 @@ REMOTE
     log "wal-receive for ${WAL_RECEIVE_SECONDS}s while burst generates WAL"
     RECV_LOG="${RESULT_DIR}/wal-receive.log"
     run_root "${WAL_RECV_DIR}" <<'REMOTE'
-set -euo pipefail
+set -eu
 WAL_RECV_DIR="$1"
 rm -rf "${WAL_RECV_DIR}"
 install -d -o postgres -g postgres "${WAL_RECV_DIR}"
 REMOTE
-    if [[ "${TOOL}" == "walrus" ]]; then
+    if [ "${TOOL}" = "walrus" ]; then
       # walrus stages locally, both tools are scored by S3 bytes
-      recv_cmd=("${WALRUS_BIN}" wal-receive "${WAL_RECV_DIR}")
+      set -- "${WALRUS_BIN}" wal-receive "${WAL_RECV_DIR}"
     else
-      recv_cmd=("${WALG_BIN}" wal-receive)
+      set -- "${WALG_BIN}" wal-receive
     fi
     # Redirect inside sudo so postgres owns receiver log
-    sudo -u postgres bash -c '
+    sudo -u postgres sh -c '
       set -a; . /etc/postgresql/wal-g.env; set +a
       log="$1"; shift
       exec "$@" >"${log}" 2>&1
-    ' _ "${RECV_LOG}" "${recv_cmd[@]}" &
+    ' _ "${RECV_LOG}" "$@" &
     RECV_PID=$!
     sleep 2
     if ! kill -0 "${RECV_PID}" 2>/dev/null; then
@@ -470,10 +472,7 @@ REMOTE
     recv_before="$(inv_size)"; recv_before="${recv_before:-0}"
     lsn_start="$(lsn_bytes)"
     log "generating WAL (burst) for ${WAL_RECEIVE_SECONDS}s"
-    WL_ENV=(PGHOST="${PGHOST_DRIVER}" PGUSER="${PGUSER}" PGPASSWORD="${PGPASSWORD}"
-      DURATION="${WAL_RECEIVE_SECONDS}" CHURN_ROWS="${CHURN_ROWS:-2000000}")
-    [[ -n "${BURST_WORKERS:-}" ]] && WL_ENV+=("WORKERS=${BURST_WORKERS}")
-    if ! env "${WL_ENV[@]}" bash "${SCRIPT_DIR}/scripts/driver/workload_burst.sh"; then
+    if ! run_burst "${WAL_RECEIVE_SECONDS}"; then
       mark_invalid "wal-receive burst degraded"
     fi
     lsn_end="$(lsn_bytes)"
@@ -485,16 +484,16 @@ REMOTE
     for _ in $(seq 1 30); do
       kill -0 "${RECV_PID}" 2>/dev/null || break
       recv_after="$(inv_size)"; recv_after="${recv_after:-0}"
-      [[ "${recv_after}" == "${prev}" ]] && break
+      [ "${recv_after}" = "${prev}" ] && break
       prev="${recv_after}"
       sleep 5
     done
-    BYTES=$(( recv_after - recv_before )); (( BYTES < 0 )) && BYTES=0
+    BYTES=$(( recv_after - recv_before )); [ "${BYTES}" -lt 0 ] && BYTES=0
 
     gen=$(( lsn_end - lsn_start ))
     log "wal-receive: generated=${gen} B (uncompressed) received=${BYTES} B (stored)"
     # WAL generated but nothing stored means receipt was not measured
-    if (( gen > 0 && BYTES == 0 )); then
+    if [ "${gen}" -gt 0 ] && [ "${BYTES}" -eq 0 ]; then
       mark_invalid "wal-receive stored 0 B to ${INV_PREFIX} while ${gen} B WAL generated"
     fi
     log "stopping wal-receive"
@@ -521,7 +520,7 @@ log "writing op metrics into ${RESULT_DIR}"
 run_root "${RESULT_DIR}" "${OP}" "${TOOL}" "${RUN_ID}" "${ELAPSED}" "${BYTES}" \
   "${MBPS}" "${UPLOAD_CONCURRENCY}" "${WAL_RECEIVE_SECONDS}" \
   "${CHECKPOINT_BEFORE_WORKLOAD}" "${DELTA_ORIGIN}" <<'REMOTE'
-set -euo pipefail
+set -eu
 RESULT_DIR="$1"; OP="$2"; TOOL="$3"; RUN_ID="$4"; ELAPSED="$5"; BYTES="$6"
 MBPS="$7"; CONCURRENCY="$8"; WAL_RECEIVE_SECONDS="$9"
 CHECKPOINT_BEFORE_WORKLOAD="${10}"

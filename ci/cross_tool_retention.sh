@@ -1,9 +1,9 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Cross-tool retention agreement: after `delete retain FULL 2`, the OTHER tool
 # must see exactly the same 2 survivors. Proves both tools compute the same
 # survivor set and neither orphans objects the other still counts. Run once with
 # each tool doing the push + delete (full backups only).
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"
@@ -14,23 +14,20 @@ list_names() { "$1" backup-list 2>/dev/null | awk '/^base_/{print $1}' | sort; }
 count_backups() { list_names "$1" | grep -c '^base_' || true; }
 
 push_three() {
-    local tool="$1"
     pg_initdb
-    pg_archive_on "$tool"
+    pg_archive_on "$1"
     pg_start
     pgbench -p "$PGPORT" -h "$PGHOST" -i -s 1 postgres >/dev/null
-    local _i
-    for _i in 1 2 3; do
+    for _ in 1 2 3; do
         psql -p "$PGPORT" -h "$PGHOST" -c "CHECKPOINT" postgres
-        if [ "$tool" = "$WALRUS_BIN" ]; then walrus backup-push "$PGDATA"; else walg backup-push "$PGDATA"; fi
+        if [ "$1" = "$WALRUS_BIN" ]; then walrus backup-push "$PGDATA"; else walg backup-push "$PGDATA"; fi
         psql -p "$PGPORT" -h "$PGHOST" -c "SELECT pg_switch_wal()" postgres
         sleep 1
     done
 }
 
 check_agreement() {
-    local deleter="$1" other="$2" label="$3"
-    local n_deleter n_other
+    deleter="$1" other="$2" label="$3"
     n_deleter=$(list_names "$deleter")
     n_other=$(list_names "$other")
     [ "$(printf '%s\n' "$n_deleter" | grep -c '^base_' || true)" -eq 2 ] \
