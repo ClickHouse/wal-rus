@@ -6,7 +6,8 @@
 //! BUFFERED_UPLOAD_LIMIT so failed uploads can be retried. Stream larger
 //! bodies via chunked transfer encoding in one attempt
 //!
-//! Env: GOOGLE_APPLICATION_CREDENTIALS, WALG_GS_PREFIX (parsed by config layer)
+//! Env: GOOGLE_APPLICATION_CREDENTIALS, WALG_GS_PREFIX,
+//! WALG_GS_DISABLE_HTTP2_CLIENT (parsed by config layer)
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -61,6 +62,8 @@ pub struct GcsConfig {
     /// Emulator endpoint (fake-gcs-server); resolved from `WALG_GS_ENDPOINT` /
     /// `STORAGE_EMULATOR_HOST` in the config layer. `Some` disables auth
     pub endpoint: Option<String>,
+    /// `WALG_GS_DISABLE_HTTP2_CLIENT`: speak HTTP/1.1 instead of negotiating HTTP/2
+    pub disable_http2_client: bool,
 }
 
 #[derive(Clone)]
@@ -89,10 +92,14 @@ impl GcsStorage {
     }
 
     pub fn with_retry_policy(cfg: GcsConfig, retry_policy: RetryPolicy) -> Result<Self> {
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .connect_timeout(crate::storage::CONNECT_TIMEOUT)
-            .read_timeout(crate::storage::READ_TIMEOUT)
-            .build()?;
+            .read_timeout(crate::storage::READ_TIMEOUT);
+        // Enable fallback to HTTP/1.1 to allow connection-per-request
+        if cfg.disable_http2_client {
+            builder = builder.http1_only();
+        }
+        let client = builder.build()?;
 
         // Emulator mode: a fake-gcs-server endpoint serves the JSON API over
         // plain HTTP and ignores auth. Skip credentials + the oauth2 token mint
@@ -563,6 +570,7 @@ mod tests {
             prefix: "p".into(),
             credentials_path: None,
             endpoint: Some("http://127.0.0.1:4443".into()),
+            disable_http2_client: true,
         })
         .expect("emulator mode needs no credentials");
         assert!(matches!(s.token_source, TokenSource::None));
@@ -581,6 +589,7 @@ mod tests {
                 prefix: "p".into(),
                 credentials_path,
                 endpoint: None,
+                disable_http2_client: false,
             })
             .expect("no key file selects metadata auth");
             assert!(
@@ -618,6 +627,7 @@ mod tests {
                 prefix: "p".into(),
                 credentials_path: None,
                 endpoint: None,
+                disable_http2_client: false,
             },
             client: Client::builder().build().unwrap(),
             host: STORAGE_HOST.into(),
@@ -645,6 +655,7 @@ mod tests {
                 prefix: "p".into(),
                 credentials_path: None,
                 endpoint: None,
+                disable_http2_client: false,
             },
             client: Client::builder().build().unwrap(),
             host,
@@ -815,6 +826,7 @@ mod tests {
                 prefix: "p".into(),
                 credentials_path: None,
                 endpoint: None,
+                disable_http2_client: false,
             },
             client: Client::builder().build().unwrap(),
             host: "http://127.0.0.1:1".into(), // unused: access_token only hits token_uri
@@ -928,6 +940,7 @@ mod tests {
             prefix: "p".into(),
             credentials_path,
             endpoint: endpoint.map(Into::into),
+            disable_http2_client: false,
         };
         let s = GcsStorage::new(cfg(None, Some("127.0.0.1:4443/"))).unwrap();
         assert_eq!(s.host, "http://127.0.0.1:4443");
