@@ -30,7 +30,7 @@ use tokio_util::sync::PollSender;
 
 use crate::pg::backup::delta::{self as delta_mod, PG_PAGE_SIZE, PagedFileDeltaMap};
 use crate::pg::backup::increment::{
-    self, Format as IncrementFormat, write_increment_header, write_native_increment_header,
+    Format as IncrementFormat, write_increment_header, write_native_increment_header,
 };
 use crate::pg::backup::tarball::{Reader, Writer, poll_read_via_fill_buf};
 use crate::pg::replication::base_backup::ChannelReader;
@@ -562,11 +562,6 @@ impl<'a, R: AsyncBufRead + Unpin> AsyncRead for IncrementBodyReader<'a, R> {
     }
 }
 
-// Keep `increment` import non-dead in case future code routes through the
-// module-typed Format directly
-#[allow(dead_code)]
-fn _bind_increment(_: increment::IncrementHeader) {}
-
 struct PartCtx {
     file_no: u32,
     builder: Writer<PartWriter>,
@@ -696,6 +691,7 @@ mod tests {
     use std::io::Read as _;
 
     use super::*;
+    use crate::pg::backup::increment;
     use tokio::io::AsyncReadExt;
 
     fn build_input_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {

@@ -80,3 +80,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: git ls-files '*.sh' | xargs shellcheck
+
+  module-cycles:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: find src -name '*.rs' | awk -f ci/module_cycles.awk
+      - run: find walparser/src -name '*.rs' | awk -f ci/module_cycles.awk

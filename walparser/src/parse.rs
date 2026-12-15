@@ -12,7 +12,6 @@ use alloc::vec::Vec;
 
 use thiserror::Error;
 
-use super::all_zero;
 use super::types::{
     BKP_IMAGE_HAS_HOLE, BLOCK_SIZE, BlockLocation, RM_NEXT_FREE_ID, RelFileNode, RmId,
     WAL_PAGE_SIZE, X_LOG_RECORD_ALIGNMENT, X_LOG_RECORD_HEADER_SIZE, X_LOG_SWITCH,
@@ -20,6 +19,12 @@ use super::types::{
     XLR_BLOCK_ID_TOPLEVEL_XID, XLR_INFO_MASK, XLR_MAX_BLOCK_ID, XLogPageHeader, XLogRecord,
     XLogRecordBlock, XLogRecordBlockHeader, XLogRecordBlockImageHeader, XLogRecordHeader,
 };
+
+/// All-zero pages mark an unwritten WAL segment tail
+pub(super) fn all_zero(buf: &[u8]) -> bool {
+    let (chunks, rest) = buf.as_chunks::<64>();
+    chunks.iter().all(|c| c.iter().fold(0, |a, &b| a | b) == 0) && rest.iter().all(|&b| b == 0)
+}
 
 #[derive(Debug, Error)]
 pub enum ParseError {

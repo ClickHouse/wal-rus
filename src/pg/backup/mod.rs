@@ -27,6 +27,8 @@ pub mod increment;
 pub mod list;
 #[cfg(feature = "backup")]
 pub mod push;
+#[cfg(feature = "backup")]
+mod push_common;
 pub mod show;
 #[cfg(feature = "backup")]
 pub mod tar_streamer;

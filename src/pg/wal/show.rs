@@ -11,7 +11,6 @@ use std::num::NonZeroU64;
 use anyhow::{Context, Result};
 use futures::StreamExt;
 use serde::Serialize;
-use tokio::io::AsyncReadExt;
 
 use crate::pg::WAL_FOLDER;
 use crate::pg::backup::list as backup_list;
@@ -259,12 +258,6 @@ pub async fn integrity_for_backup(
         cursor = cursor.next(seg_size);
     }
     Ok(gaps)
-}
-
-#[allow(dead_code)]
-async fn _unused_reader(_r: &mut (dyn tokio::io::AsyncRead + Unpin)) {
-    let mut buf = [0u8; 0];
-    let _ = AsyncReadExt::read(_r, &mut buf).await;
 }
 
 #[cfg(test)]

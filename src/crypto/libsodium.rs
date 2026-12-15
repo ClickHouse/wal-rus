@@ -33,7 +33,8 @@ use dryoc::constants::{
 use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::compression::AsyncReader;
-use crate::crypto::{Crypter, DynCrypter};
+
+use super::crypter::{Crypter, DynCrypter};
 
 /// libsodium chunk size: 8192 plaintext bytes per push. Matches wal-g
 const CHUNK_SIZE: usize = 8192;

@@ -24,6 +24,7 @@ use crate::concurrency::BoundedTasks;
 use crate::config::Settings;
 use crate::storage::DynStorage;
 
+use super::download::download_to_running;
 use super::segment::{SegmentName, wal_segment_size};
 
 /// `<pg_wal>/.wal-g/prefetch/`
@@ -127,7 +128,7 @@ async fn fetch_one(
     // and rate limits via the shared helper) so a concurrent wal-fetch can watch
     // it grow and reuse it rather than re-downloading. Promote by rename on
     // completion. Ok(false): another prefetcher already owns running/<seg>
-    if super::fetch::download_to_running(settings, &storage, name, running).await? {
+    if download_to_running(settings, &storage, name, running).await? {
         fs::rename(running, ready)
             .await
             .with_context(|| format!("rename {} -> {}", running.display(), ready.display()))?;

@@ -7,8 +7,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-use walrus::cli::DaemonOp;
 use walrus::config::{Settings, StorageSettings};
+use walrus::daemon::client::DaemonOp;
 use walrus::daemon::protocol::{MessageType, read_message, write_message};
 use walrus::storage::fs::FsStorage;
 
