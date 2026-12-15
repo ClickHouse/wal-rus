@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Adapted from wal-g docker/pg_tests/scripts/tests/daemon_test.sh +
 # daemon_client_test.sh. walrus's daemon currently exposes Check / WalPush /
 # WalFetch over the wal-g binary wire protocol.
@@ -7,7 +7,7 @@
 # CLI daemon-client check, daemon-driven wal-push, then ordinary wal-fetch
 # pulls the segment back.
 
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"
@@ -22,7 +22,10 @@ sleep 2
 WAL=""
 for f in "$PGDATA"/pg_wal/*; do
     name=$(basename "$f")
-    [[ $name =~ ^[0-9A-F]{24}$ ]] && { WAL=$name; break; }
+    if printf '%s\n' "$name" | grep -qxE '[0-9A-F]{24}'; then
+        WAL=$name
+        break
+    fi
 done
 [ -n "$WAL" ] || { echo "no WAL segment found"; exit 1; }
 
@@ -38,10 +41,10 @@ done
 [ -S "$SOCKET" ] || { echo "daemon socket never appeared"; cat "$WORKROOT/daemon.log"; exit 1; }
 
 # Bare wire-protocol CHECK: 'C' + 2-byte big-endian length (header+body) + "CHECK".
-# Daemon answers 'O' 0x00 0x03 ("OO" after tr -d '\0' matches wal-g's test).
-RESP=$(printf 'C\x00\x08CHECK' | nc -U -w 5 "$SOCKET" | tr -d '\0')
+# Daemon answers a bare 'O' like wal-g
+RESP=$(printf 'C\000\010CHECK' | nc -U -w 5 "$SOCKET")
 case "$RESP" in
-    O*) echo "daemon wire CHECK OK ($RESP)" ;;
+    O) echo "daemon wire CHECK OK ($RESP)" ;;
     *) echo "unexpected daemon response: '$RESP'"; exit 1 ;;
 esac
 

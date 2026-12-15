@@ -1,9 +1,9 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Cross-tool delta-backup interop: one tool writes a full + a 1-step wi1 delta,
 # the other restores the whole chain (parent + increment) and replays. Forward:
 # walrus writes, wal-g restores. Reverse: wal-g writes, walrus restores.
 # Exercises the shared wi1 increment format + IncrementFrom chain discovery.
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"

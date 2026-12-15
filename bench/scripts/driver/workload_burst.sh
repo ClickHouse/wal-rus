@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 #
 # workload_burst.sh
 #
@@ -24,7 +24,7 @@
 #   COPY_ROWS       50000     rows per COPY batch (copy workers)
 #   PROTOCOL        prepared  pgbench query protocol for the UPDATE workers
 
-set -euo pipefail
+set -eu
 
 PGPORT="${PGPORT:-5432}"
 PGDATABASE="${PGDATABASE:-walbench}"
@@ -42,7 +42,7 @@ COPY_WORKERS="${COPY_WORKERS:-$(( WORKERS / 4 > 0 ? WORKERS / 4 : 1 ))}"
 : "${PGHOST:?Set PGHOST to the SUT private IP}"
 : "${PGUSER:?Set PGUSER to the login role}"
 
-if (( COPY_WORKERS > WORKERS )); then
+if [ "${COPY_WORKERS}" -gt "${WORKERS}" ]; then
     echo "FATAL: COPY_WORKERS (${COPY_WORKERS}) > WORKERS (${WORKERS})" >&2
     exit 1
 fi
@@ -58,7 +58,7 @@ echo "==> update_batch=${UPDATE_BATCH} copy_rows=${COPY_ROWS} churn_rows=${CHURN
 WORKDIR="$(mktemp -d)"
 cleanup() {
     # Kill any remaining workers, then remove temp scripts
-    if [[ -n "${WORKER_PIDS:-}" ]]; then
+    if [ -n "${WORKER_PIDS:-}" ]; then
         # shellcheck disable=SC2086
         kill ${WORKER_PIDS} 2>/dev/null || true
     fi
@@ -72,7 +72,7 @@ COPY_SQL="${WORKDIR}/copy.sql"
 # UPDATE worker mutates indexed columns: post-checkpoint first page touch emits
 # an FPI, so random scatter across the wide 5-index table maximizes WAL bytes/row
 {
-    echo "\\set rmax ${CHURN_ROWS}"
+    printf '\\set rmax %s\n' "${CHURN_ROWS}"
     echo "BEGIN;"
     for _ in $(seq 1 "${UPDATE_BATCH}"); do
         cat <<'SQL'
@@ -92,7 +92,7 @@ SQL
 
 # COPY worker bulk-inserts fully logged rows into wal_bulk
 {
-    echo "\\set batch random(1, 1000000000)"
+    printf '\\set batch random(1, 1000000000)\n'
     cat <<SQL
 INSERT INTO wal_bulk (id, batch, blob)
 SELECT g, :batch, repeat(md5((g + :batch)::text), ${COPY_BLOB_REPEAT})
@@ -110,16 +110,16 @@ psql -X -v ON_ERROR_STOP=1 -c "TRUNCATE TABLE wal_bulk;"
 # One pgbench process per worker keeps COPY and UPDATE isolated
 WORKER_PIDS=""
 
+# Args: label script protocol
 launch_worker() {
-    local label="$1" script="$2" proto="$3"
     pgbench \
         -c 1 -j 1 \
         -T "${DURATION}" \
-        -M "${proto}" \
+        -M "$3" \
         --no-vacuum \
-        -f "${script}" \
+        -f "$2" \
         "${PGDATABASE}" \
-        > "${WORKDIR}/${label}.log" 2>&1 &
+        > "${WORKDIR}/$1.log" 2>&1 &
     WORKER_PIDS="${WORKER_PIDS} $!"
 }
 
@@ -144,7 +144,7 @@ WORKER_PIDS=""   # all reaped
 
 echo "==> Per-worker pgbench summaries:"
 for log in "${WORKDIR}"/*.log; do
-    [[ -e "${log}" ]] || continue
+    [ -e "${log}" ] || continue
     echo "---- $(basename "${log}" .log) ----"
     grep -E "tps|number of transactions actually processed|failed" "${log}" || cat "${log}"
 done
@@ -156,7 +156,7 @@ failed_txns="$(grep -hoE 'number of failed transactions: [0-9]+' "${WORKDIR}"/*.
 echo "==> Burst finished: failed_workers=${failed_workers} failed_txns=${failed_txns}"
 
 # Degraded bursts are not comparable
-if (( failed_workers != 0 || failed_txns != 0 )); then
+if [ "${failed_workers}" -ne 0 ] || [ "${failed_txns}" -ne 0 ]; then
     echo "FATAL: burst degraded (${failed_workers} worker(s) failed, ${failed_txns} failed txn(s))" >&2
     exit 1
 fi

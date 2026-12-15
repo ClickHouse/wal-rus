@@ -77,7 +77,7 @@ resource "terraform_data" "bootstrap" {
   # m5d local NVMe is mounted by 00_mount_nvme.sh, so no SKIP_MOUNT
   provisioner "remote-exec" {
     inline = [
-      "cd /home/ubuntu/walrus/bench && sudo bash setup.sh",
+      "cd /home/ubuntu/walrus/bench && sudo sh setup.sh",
     ]
   }
 }

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use walrus::cli::DaemonOp;
@@ -127,17 +128,15 @@ async fn daemon_closes_connection_on_handler_error() {
     write_message(&mut stream, MessageType::Check, &[])
         .await
         .unwrap();
-    let (resp, _) = read_message(&mut stream).await.unwrap();
-    assert_eq!(resp, MessageType::Ok);
+    assert_eq!(stream.read_u8().await.unwrap(), MessageType::Ok as u8);
 
     // Unsupported request type: dispatch bails, daemon answers Error and closes
     write_message(&mut stream, MessageType::Ok, &[])
         .await
         .unwrap();
-    let (resp, _) = read_message(&mut stream).await.unwrap();
-    assert_eq!(resp, MessageType::Error);
+    assert_eq!(stream.read_u8().await.unwrap(), MessageType::Error as u8);
     assert!(
-        read_message(&mut stream).await.is_err(),
+        stream.read_u8().await.is_err(),
         "connection should be closed after handler error"
     );
 
@@ -167,4 +166,32 @@ async fn client_operation_timeout_fires() {
     assert!(err.to_string().contains("timed out"), "got: {err}");
 
     server.abort();
+}
+
+/// wal-g daemons answer with one type byte and no length
+#[tokio::test]
+async fn client_accepts_walg_bare_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("walg.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        for reply in *b"ON" {
+            let (mut s, _) = listener.accept().await.unwrap();
+            read_message(&mut s).await.unwrap();
+            s.write_all(&[reply]).await.unwrap();
+        }
+    });
+    let fetch = || DaemonOp::WalFetch {
+        name: "000000010000000000000001".into(),
+        dst: "pg_wal/RECOVERYXLOG".into(),
+    };
+    let to = Duration::from_secs(5);
+    walrus::daemon::client::run(&socket, fetch(), to, to)
+        .await
+        .unwrap();
+    let err = walrus::daemon::client::run(&socket, fetch(), to, to)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("archive not found"), "got: {err}");
+    server.await.unwrap();
 }

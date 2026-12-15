@@ -1,8 +1,8 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Reverse bucket interop: wal-g writes the backup, walrus reads it.
 # Mirrors the second half of scripts/vm-cross-tool.sh.
 
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"

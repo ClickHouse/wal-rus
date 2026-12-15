@@ -1,9 +1,9 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Cross-tool libsodium-encrypted bucket interop (full backups; delta interop is
 # covered by cross_tool_delta.sh). A 32-byte raw key (default transform = none)
 # is read by both tools from WALG_LIBSODIUM_KEY. Forward: walrus encrypts, wal-g
 # restores. Reverse: wal-g encrypts, walrus restores.
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"

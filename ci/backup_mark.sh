@@ -1,10 +1,10 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Adapted from wal-g docker/pg_tests/scripts/tests/backup_mark_permanent_test.sh
 # and backup_mark_impermanent_test.sh. walrus doesn't yet implement delete, so
 # this verifies only the sentinel mutation (IsPermanent toggle) rather than
 # delete-retention interaction.
 
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"

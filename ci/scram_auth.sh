@@ -1,8 +1,8 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # SCRAM-SHA-256 auth against a live cluster. backup-push connects over TCP with
 # PGPASSWORD, driving walrus's SASL/SCRAM client. Asserts the right password
 # authenticates and a wrong one fails with an auth error.
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"

@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Adapted from the test_wal_overwrites() block in wal-g's test_full_backup.sh.
 # Covers:
 #   - .history files always content-compared (idempotent even with
@@ -7,7 +7,7 @@
 #     WALG_PREVENT_WAL_OVERWRITE=true
 #   - mismatched content rejected in both modes for .history
 
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"

@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Delta backup via WAL sidecars (WALG_USE_WAL_DELTA). The archiver records a
 # `<group>_delta` sidecar per complete 16-segment group; backup-push's delta map
 # then folds the whole group instead of re-parsing its raw WAL. Group 0 never
@@ -8,7 +8,7 @@
 #
 # walrus-only: parent full, spread real heap changes across a full group, take a
 # 1-step delta whose map folds the sidecar, then restore the chain + replay.
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"

@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 #
 # run.sh DAEMON RUN_ID
 #
@@ -12,15 +12,15 @@
 # Results land under bench/results/<DAEMON>-<RUN_ID>/ (override RESULTS_ROOT).
 # Assumes ./setup.sh has run and the bench DB is seeded (pgbench_init.sh).
 # Run as normal user, sudo handles root steps
-set -euo pipefail
+set -eu
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" >/dev/null 2>&1 && pwd)"
 LOG_TAG=run
 # shellcheck source=scripts/lib.sh
 . "${SCRIPT_DIR}/scripts/lib.sh"
 load_config
 
-if [[ $# -ne 2 ]]; then
+if [ $# -ne 2 ]; then
   echo "usage: $0 <walg|walrus|pgbackrest> <run_id>" >&2
   exit 2
 fi
@@ -53,7 +53,7 @@ RESULTS_ROOT="${RESULTS_ROOT:-${SCRIPT_DIR}/results}"
 RESULT_DIR="${RESULTS_ROOT}/${DAEMON}-${RUN_ID}"
 SAMPLER="/usr/local/bin/bench-sampler"
 WORKLOAD="${SCRIPT_DIR}/scripts/driver/run_workload.sh"
-if [[ "${DAEMON}" == "pgbackrest" ]]; then
+if [ "${DAEMON}" = "pgbackrest" ]; then
   INV_PREFIX="s3://${BUCKET}${PGBACKREST_REPO_PATH}"
 else
   INV_PREFIX="${WALG_PREFIX}"
@@ -65,11 +65,11 @@ require_seeded
 log "daemon=${DAEMON} run_id=${RUN_ID} concurrency=${UPLOAD_CONCURRENCY}"
 
 # --- step 1: select + configure the daemon -----------------------------------
-if [[ "${DAEMON}" == "pgbackrest" ]]; then
+if [ "${DAEMON}" = "pgbackrest" ]; then
   log "configuring pgbackrest (stanza=${PGBACKREST_STANZA}, process-max=${UPLOAD_CONCURRENCY})"
   run_root "${UPLOAD_CONCURRENCY}" "${PGBACKREST_STANZA}" "${PGDATA_DIR}" "${PGBIN}" \
     "${PGBACKREST_REPO_PATH}" <<'REMOTE'
-set -euo pipefail
+set -eu
 CONCURRENCY="$1"; STANZA="$2"; PGDATA_DIR="$3"; PGBIN="$4"; REPO_PATH="$5"
 CONF="/etc/pgbackrest/pgbackrest.conf"
 
@@ -77,7 +77,7 @@ CONF="/etc/pgbackrest/pgbackrest.conf"
 systemctl stop wal-g.service walrus.service 2>/dev/null || true
 rm -f /tmp/wal-g
 
-[[ -f "${CONF}" ]] || { echo "error: ${CONF} missing (run 05_install_pgbackrest.sh)" >&2; exit 1; }
+[ -f "${CONF}" ] || { echo "error: ${CONF} missing (run 05_install_pgbackrest.sh)" >&2; exit 1; }
 sed -i -E "s/^process-max=.*/process-max=${CONCURRENCY}/" "${CONF}"
 if grep -qE '^repo1-path=' "${CONF}"; then
   sed -i -E "s#^repo1-path=.*#repo1-path=${REPO_PATH}#" "${CONF}"
@@ -113,8 +113,8 @@ else
     AWS_REGION="${AWS_REGION}" WALG_COMPRESSION_METHOD="${COMPRESSION}" \
     AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-}" AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-}" \
     AWS_SESSION_TOKEN="${AWS_SESSION_TOKEN:-}" \
-    sudo -E bash "${SCRIPT_DIR}/scripts/sut/11_write_walg_env.sh"
-  sudo bash "${SCRIPT_DIR}/scripts/sut/30_select_daemon.sh" "${DAEMON}"
+    sudo -E sh "${SCRIPT_DIR}/scripts/sut/11_write_walg_env.sh"
+  sudo sh "${SCRIPT_DIR}/scripts/sut/30_select_daemon.sh" "${DAEMON}"
 
   log "pre-drain leftover backlog"
   drain_backlog 10 300
@@ -129,11 +129,8 @@ trap stop_sampler EXIT
 
 # --- step 3: drive the workload (local) --------------------------------------
 log "starting workload against PG ${PGHOST_DRIVER}"
-WL_ENV=(PGHOST="${PGHOST_DRIVER}" PGUSER="${PGUSER}" PGPASSWORD="${PGPASSWORD}" RUN_ID="${DAEMON}-${RUN_ID}")
-for v in BURST_SECONDS BURST_WORKERS COPY_WORKERS COPY_BLOB_REPEAT CHURN_ROWS; do
-  if [[ -n "${!v:-}" ]]; then WL_ENV+=("${v}=${!v}"); fi
-done
-if env "${WL_ENV[@]}" bash "${WORKLOAD}"; then
+# Burst tunables reach workload via load_config auto-export
+if PGHOST="${PGHOST_DRIVER}" RUN_ID="${DAEMON}-${RUN_ID}" sh "${WORKLOAD}"; then
   log "workload complete"
 else
   mark_invalid "burst degraded (failed workers or failed transactions)"

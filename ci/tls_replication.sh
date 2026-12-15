@@ -1,9 +1,9 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # TLS replication handshake against a test-CA server cert. backup-push opens a
 # replication connection over TCP, so PGSSLMODE drives walrus's maybe_upgrade.
 # Asserts: verify-full + verify-ca succeed with the right root; a wrong root
 # fails closed; require succeeds without verification.
-set -euxo pipefail
+set -eux
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"
@@ -20,10 +20,11 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
 # Server cert with CN + SAN = 127.0.0.1 (verify-full checks the IP SAN)
 openssl req -newkey rsa:2048 -nodes \
     -keyout "$CERTS/server.key" -out "$CERTS/server.csr" -subj '/CN=127.0.0.1'
+printf 'subjectAltName=IP:127.0.0.1\n' >"$CERTS/server.ext"
 openssl x509 -req -in "$CERTS/server.csr" \
     -CA "$CERTS/ca.crt" -CAkey "$CERTS/ca.key" -CAcreateserial \
     -out "$CERTS/server.crt" -days 2 \
-    -extfile <(printf 'subjectAltName=IP:127.0.0.1\n')
+    -extfile "$CERTS/server.ext"
 # PG refuses a group/world-readable key
 chmod 600 "$CERTS/server.key"
 

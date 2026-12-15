@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Shared helpers for walrus CI tests. Sourced by ci/*.sh.
 #
 # Adapted from wal-g's docker/pg_tests/scripts/tests/test_functions/. Differs
@@ -6,7 +6,7 @@
 # isolation), and storage defaults to fs (WALG_FILE_PREFIX) since walrus's S3
 # matrix isn't on this path yet.
 
-set -euo pipefail
+set -eu
 
 : "${PG_BIN:?PG_BIN must point at the postgresql bindir, e.g. /usr/lib/postgresql/16/bin}"
 : "${WALRUS_BIN:?WALRUS_BIN must point at the walrus binary}"
@@ -32,8 +32,7 @@ mkdir -p "$PGHOST"
 # prefix pg_archive_on inlines so the archive_command subprocess targets the
 # same backend. s3 points at SeaweedFS (path-style), gcs at fake-gcs-server.
 storage_init() {
-    local backend="${WALRUS_STORAGE_BACKEND:-fs}"
-    case "$backend" in
+    case "${WALRUS_STORAGE_BACKEND:-fs}" in
     fs)
         export WALG_FILE_PREFIX="$WORKROOT/storage"
         # wal-g still recognises the legacy file:// URL; set both so either
@@ -44,8 +43,7 @@ storage_init() {
         ;;
     s3)
         : "${WALRUS_S3_ENDPOINT:?set WALRUS_S3_ENDPOINT, e.g. http://127.0.0.1:8333}"
-        local bucket="${WALRUS_S3_BUCKET:-walrus}"
-        WALG_S3_PREFIX="s3://$bucket/$(basename "$WORKROOT")"
+        WALG_S3_PREFIX="s3://${WALRUS_S3_BUCKET:-walrus}/$(basename "$WORKROOT")"
         export WALG_S3_PREFIX
         export AWS_ENDPOINT_URL="$WALRUS_S3_ENDPOINT"
         export AWS_S3_FORCE_PATH_STYLE=true
@@ -56,14 +54,13 @@ storage_init() {
         ;;
     gcs)
         : "${FAKE_GCS_ENDPOINT:?set FAKE_GCS_ENDPOINT, e.g. http://127.0.0.1:4443}"
-        local bucket="${WALRUS_GS_BUCKET:-walrus}"
-        WALG_GS_PREFIX="gs://$bucket/$(basename "$WORKROOT")"
+        WALG_GS_PREFIX="gs://${WALRUS_GS_BUCKET:-walrus}/$(basename "$WORKROOT")"
         export WALG_GS_PREFIX
         export WALG_GS_ENDPOINT="$FAKE_GCS_ENDPOINT"
         WALG_ARCHIVE_ENV="WALG_GS_PREFIX=$WALG_GS_PREFIX WALG_GS_ENDPOINT=$WALG_GS_ENDPOINT"
         ;;
     *)
-        echo "unknown WALRUS_STORAGE_BACKEND=$backend" >&2
+        echo "unknown WALRUS_STORAGE_BACKEND=$WALRUS_STORAGE_BACKEND" >&2
         exit 1
         ;;
     esac
@@ -155,9 +152,8 @@ pg_drop() {
 }
 
 pg_recovery_conf() {
-    local restore_cmd=$1
     touch "$PGDATA/recovery.signal"
-    printf 'restore_command = %s\n' "'$restore_cmd'" >>"$PGDATA/postgresql.conf"
+    printf 'restore_command = %s\n' "'$1'" >>"$PGDATA/postgresql.conf"
 }
 
 # Re-export so child processes inherit a clean env. Avoid hard-coding
@@ -183,7 +179,7 @@ walg() {
 # connection. Both tools take the same positional, so a lane picks fs vs
 # streaming by what it forwards here.
 cross_roundtrip() {
-    local writer="$1" reader="$2"
+    writer="$1" reader="$2"
     shift 2
     pg_initdb
     pg_archive_on "$writer"
@@ -203,8 +199,7 @@ cross_roundtrip() {
 
     pg_recovery_conf "$reader wal-fetch %f %p"
     pg_start
-    local _i
-    for _i in $(seq 1 60); do
+    for _ in $(seq 1 60); do
         if psql -p "$PGPORT" -h "$PGHOST" -tAc 'SELECT pg_is_in_recovery()' postgres 2>/dev/null | grep -qx f; then
             break
         fi
@@ -224,7 +219,7 @@ cross_roundtrip() {
 # be built; pg_switch_wal + sleep flushes the changed segment before the delta.
 # Leaves the cluster stopped + dropped.
 cross_delta_roundtrip() {
-    local writer="$1" reader="$2"
+    writer="$1" reader="$2"
     pg_initdb
     pg_archive_on "$writer"
     pg_start
@@ -262,8 +257,7 @@ cross_delta_roundtrip() {
 
     pg_recovery_conf "$reader wal-fetch %f %p"
     pg_start
-    local _i
-    for _i in $(seq 1 60); do
+    for _ in $(seq 1 60); do
         if psql -p "$PGPORT" -h "$PGHOST" -tAc 'SELECT pg_is_in_recovery()' postgres 2>/dev/null | grep -qx f; then
             break
         fi

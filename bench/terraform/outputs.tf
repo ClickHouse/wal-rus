@@ -30,7 +30,7 @@ output "walrus_src_remote" {
 
 output "next_steps" {
   description = "What to do after apply."
-  value = var.run_setup ? "Box bootstrapped. SSH in: ssh -i ${local_sensitive_file.ssh_key.filename} ubuntu@${aws_instance.bench.public_ip}; then cd walrus/bench && bash scripts/sut/40_smoke_test.sh, seed the DB, run matrix.sh." : (
+  value = var.run_setup ? "Box bootstrapped. SSH in: ssh -i ${local_sensitive_file.ssh_key.filename} ubuntu@${aws_instance.bench.public_ip}; then cd walrus/bench && sh scripts/sut/40_smoke_test.sh, seed the DB, run matrix.sh." : (
     var.walrus_src_tarball != "" ? "Source uploaded. SSH in, cd walrus/bench, fill config.env, run sudo ./setup.sh (or re-apply with -var run_setup=true)." : "Bare box. Get the harness onto it (set walrus_src_tarball, or scp/clone), then run setup.sh."
   )
 }

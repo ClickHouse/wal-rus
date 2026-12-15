@@ -1,8 +1,8 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Smoke test active archive daemon
 #
 # Usage: BUCKET=my-bucket sudo ./40_smoke_test.sh   (or pass BUCKET as $1)
-set -euo pipefail
+set -eu
 
 BUCKET="${BUCKET:-${1:-}}"
 PGBIN="${PGBIN:-/usr/lib/postgresql/18/bin}"
@@ -12,7 +12,7 @@ AWS_REGION="${AWS_REGION:-us-east-1}"
 WAL_SWITCHES="${WAL_SWITCHES:-5}"
 WAIT_SECONDS="${WAIT_SECONDS:-90}"
 
-if [[ -z "${BUCKET}" ]]; then
+if [ -z "${BUCKET}" ]; then
   echo "ERROR: BUCKET is required (env BUCKET=... or first positional arg)." >&2
   exit 1
 fi
@@ -21,7 +21,7 @@ S3_WAL_PREFIX="s3://${BUCKET}/walg-bench/wal_005/"
 
 run_psql() { sudo -u postgres "${PSQL}" -X -v ON_ERROR_STOP=1 -p 5432 "$@"; }
 
-if [[ ! -S "${SOCKET}" ]]; then
+if [ ! -S "${SOCKET}" ]; then
   echo "ERROR: daemon socket ${SOCKET} not present; start a daemon first." >&2
   exit 1
 fi
@@ -47,12 +47,12 @@ done
 run_psql -d postgres -tAc "SELECT pg_switch_wal();" >/dev/null
 
 echo "=== Waiting up to ${WAIT_SECONDS}s for NEW archived WAL under ${S3_WAL_PREFIX} ==="
-deadline=$(( SECONDS + WAIT_SECONDS ))
+deadline=$(( $(date +%s) + WAIT_SECONDS ))
 found=0
 count="${before}"
-while (( SECONDS < deadline )); do
+while [ "$(date +%s)" -lt "${deadline}" ]; do
   count="$(aws s3 ls "${S3_WAL_PREFIX}" --region "${AWS_REGION}" 2>/dev/null | grep -c . || true)"
-  if (( count > before )); then
+  if [ "${count}" -gt "${before}" ]; then
     found=1
     break
   fi
@@ -63,7 +63,7 @@ echo "=== Archiver status ==="
 run_psql -d postgres -c \
   "SELECT archived_count, failed_count, last_archived_wal FROM pg_stat_archiver;" || true
 
-if (( found == 0 )); then
+if [ "${found}" -eq 0 ]; then
   echo "FAIL: object count under ${S3_WAL_PREFIX} did not rise past baseline ${before} (still ${count}) after ${WAIT_SECONDS}s — this daemon did not archive." >&2
   echo "Listing parent for diagnostics:" >&2
   aws s3 ls "s3://${BUCKET}/walg-bench/" --region "${AWS_REGION}" >&2 || true

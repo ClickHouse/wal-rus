@@ -1,19 +1,19 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Build wal-g at the pinned commit and install the PG binary + daemon client.
-set -euo pipefail
+set -eu
 
 WALG_COMMIT="${WALG_COMMIT:-4f43d2f03c49bf29633fbd94704b10e862c7e8a8}"
 WALG_REPO="${WALG_REPO:-https://github.com/wal-g/wal-g.git}"
 SRC_DIR="${SRC_DIR:-/opt/walbench/src/wal-g}"
 GOBIN_DIR="/usr/bin"
 
-if [[ $EUID -ne 0 ]]; then
+if [ "$(id -u)" -ne 0 ]; then
   echo "ERROR: must run as root (use sudo) so installs to /usr/bin succeed." >&2
   exit 1
 fi
 
 # Idempotent: skip the rebuild if both binaries are already installed.
-if [[ -z "${FORCE_REBUILD:-}" && -x /usr/bin/wal-g && -x /usr/bin/walg-daemon-client ]]; then
+if [ -z "${FORCE_REBUILD:-}" ] && [ -x /usr/bin/wal-g ] && [ -x /usr/bin/walg-daemon-client ]; then
   echo "wal-g already installed ($(/usr/bin/wal-g --version 2>/dev/null | head -1)); skipping (FORCE_REBUILD=1 to rebuild)."
   exit 0
 fi
@@ -30,7 +30,7 @@ echo "Using $(go version)"
 echo "=== Fetching wal-g @ ${WALG_COMMIT} ==="
 mkdir -p "${SRC_DIR}"
 cd "${SRC_DIR}"
-if [[ ! -d .git ]]; then
+if [ ! -d .git ]; then
   git init -q
   git remote add origin "${WALG_REPO}"
 fi

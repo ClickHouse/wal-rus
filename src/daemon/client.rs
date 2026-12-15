@@ -10,11 +10,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use tokio::io::AsyncReadExt;
 use tokio::net::UnixStream;
 
 use crate::cli::DaemonOp;
 
-use super::protocol::{MessageType, read_message, write_message};
+use super::protocol::{MessageType, write_message};
 
 pub async fn run(
     socket: &Path,
@@ -45,8 +46,8 @@ pub async fn run(
                 write_message(&mut stream, MessageType::WalFetch, &[name.as_str(), d]).await?;
             }
         }
-        let (resp, _) = read_message(&mut stream).await?;
-        anyhow::Ok(resp)
+        let resp = stream.read_u8().await?;
+        MessageType::from_byte(resp).ok_or_else(|| anyhow!("unknown daemon reply byte {resp}"))
     };
 
     let resp = with_timeout(op_timeout, "daemon operation", exchange).await?;

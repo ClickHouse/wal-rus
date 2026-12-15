@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 #
 # calibrate.sh
 #
@@ -21,13 +21,13 @@
 #   WORKERS        <nproc> burst workers to calibrate with (passed through)
 #   (any other workload_burst.sh env vars are passed through unchanged)
 
-set -euo pipefail
+set -eu
 
 PGPORT="${PGPORT:-5432}"
 PGDATABASE="${PGDATABASE:-walbench}"
 CAL_DURATION="${CAL_DURATION:-300}"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BURST="${SCRIPT_DIR}/workload_burst.sh"
 
 : "${PGHOST:?Set PGHOST to the SUT private IP}"
@@ -35,7 +35,7 @@ BURST="${SCRIPT_DIR}/workload_burst.sh"
 
 export PGPORT PGDATABASE
 
-if [[ ! -x "${BURST}" ]]; then
+if [ ! -x "${BURST}" ]; then
     echo "FATAL: ${BURST} not found or not executable" >&2
     exit 1
 fi
@@ -60,7 +60,7 @@ end_bytes="$(wal_bytes)"
 end_epoch="$(date +%s)"
 
 elapsed=$(( end_epoch - start_epoch ))
-if (( elapsed <= 0 )); then
+if [ "${elapsed}" -le 0 ]; then
     elapsed=1
 fi
 gen_bytes=$(( end_bytes - start_bytes ))
