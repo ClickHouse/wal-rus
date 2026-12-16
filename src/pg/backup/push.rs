@@ -213,16 +213,12 @@ pub async fn handle(
                 // walk vs wal-summaries decided by --delta-from-wal-summaries.
                 // Failures here drop us to a full backup rather than aborting
                 // (wal-g semantics: a partial delta is worse than a full)
-                if let Some(p) = parent.as_ref() {
-                    let span = info.start_lsn.saturating_sub(p.start_lsn);
-                    if info.start_lsn <= p.start_lsn {
-                        tracing::warn!(
-                            target: "backup_push",
-                            "new start LSN {:X} <= parent {:X}; producing a full backup",
-                            info.start_lsn,
-                            p.start_lsn,
-                        );
-                    } else if args.delta_from_wal_summaries {
+                if let Some(p) = parent
+                    .as_ref()
+                    .filter(|p| p.is_base_for(system_identifier, info.timeline, info.start_lsn))
+                {
+                    let span = info.start_lsn - p.start_lsn;
+                    if args.delta_from_wal_summaries {
                         match build_delta_map_from_summaries(
                             settings,
                             &storage,

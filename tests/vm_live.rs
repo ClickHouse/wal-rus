@@ -107,6 +107,8 @@ async fn backup_push_fetch_against_live_pg() {
     }
     assert!(found_sentinel, "no sentinel under {:?}", storage_dir);
     assert!(found_part, "no tar parts under {:?}", storage_dir);
+    let wal = walkdir(&storage_dir.join("wal_005"));
+    assert!(!wal.iter().any(|k| k.ends_with(".in_progress")), "{wal:?}");
 
     // If the cluster has user tablespaces, redirect them into the temp dir so
     // we don't try to write to /var/lib/postgresql which is postgres-owned
@@ -903,6 +905,7 @@ async fn wal_summaries_parse_real_pg_files() {
 /// reconstruct byte-for-byte against a non-delta backup of the same state.
 #[tokio::test]
 async fn delta_from_summaries_against_live_pg() {
+    let _guard = LIVE_DELTA.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let storage_dir = dir.path().join("storage");
     std::fs::create_dir_all(&storage_dir).unwrap();
@@ -1215,4 +1218,291 @@ async fn tablespace_backup_restore_against_live_pg() {
 
     psql(&format!("DROP TABLE IF EXISTS {tbl}"));
     psql(&format!("DROP TABLESPACE IF EXISTS {ts_name}"));
+}
+
+// ── delta restores must match a full backup of the same state ─────────────
+
+/// Serializes delta scenarios: each takes several backups against a small
+/// max_wal_senders, and delta_from_summaries flips summarize_wal off
+static LIVE_DELTA: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// None when summaries mode needs PG17+
+async fn scenario_lock(summaries: bool) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    let psql = psql_runner();
+    if summaries {
+        let ver: i64 = psql("SHOW server_version_num").parse().unwrap();
+        if ver < 170000 {
+            return None;
+        }
+    }
+    let g = LIVE_DELTA.lock().await;
+    if summaries {
+        psql("ALTER SYSTEM SET summarize_wal = on");
+        psql("SELECT pg_reload_conf()");
+        wait_for_guc(&psql, "summarize_wal", "on").await;
+    }
+    Some(g)
+}
+
+fn psql_db(db: &str) -> impl Fn(&str) -> String {
+    let mut cmd_env = std::collections::HashMap::new();
+    for k in ["PGHOST", "PGPORT", "PGUSER"] {
+        if let Ok(v) = std::env::var(k) {
+            cmd_env.insert(k, v);
+        }
+    }
+    let db = db.to_string();
+    move |sql: &str| -> String {
+        let out = std::process::Command::new("psql")
+            .envs(&cmd_env)
+            .args(["-d", &db, "-Atqc", sql])
+            .output()
+            .expect("invoke psql");
+        assert!(
+            out.status.success(),
+            "psql `{sql}` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+}
+
+/// Full backup, `mutate`, delta backup, baseline full. Returns restored delta &
+/// baseline dirs, or None when summaries never covered the delta start
+async fn delta_vs_full(
+    root: &std::path::Path,
+    summaries: bool,
+    mutate: impl FnOnce(),
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let storage_dir = root.join("storage");
+    std::fs::create_dir_all(&storage_dir).unwrap();
+    let s = settings_for(storage_dir.to_str().unwrap());
+    let store = Arc::new(FsStorage::new(&storage_dir).unwrap()) as Arc<dyn Storage>;
+    let psql = psql_runner();
+    let data_dir = std::path::PathBuf::from(psql("SHOW data_directory"));
+    let full = || backup::push::PushArgs {
+        full: true,
+        ..default_push_args()
+    };
+    backup::push::handle(&s, store.clone(), full(), pg_cfg())
+        .await
+        .expect("parent full");
+    let parent = backup::fetch::resolve_name(&store, "LATEST").await.unwrap();
+
+    mutate();
+    let mutate_lsn =
+        walrus::pg::backup::parse_pg_lsn(&psql("SELECT pg_current_wal_insert_lsn()")).unwrap();
+    psql("SELECT pg_logical_emit_message(true, 'walrus', repeat('m', 262144))");
+    psql("CHECKPOINT");
+    psql("SELECT pg_switch_wal()");
+    if summaries {
+        let tli: u32 = psql("SELECT timeline_id FROM pg_control_checkpoint()")
+            .parse()
+            .unwrap();
+        wait_for_coverage(&psql, tli, mutate_lsn).await;
+    } else {
+        archive_pg_wal(&s, &store, &data_dir.join("pg_wal")).await;
+    }
+
+    let mut s_delta = s.clone();
+    s_delta.delta.max_steps = 1;
+    let mut delta = None;
+    for _ in 0..6 {
+        backup::push::handle(
+            &s_delta,
+            store.clone(),
+            backup::push::PushArgs {
+                pgdata: Some(data_dir.clone()),
+                delta_from_wal_summaries: summaries,
+                ..default_push_args()
+            },
+            pg_cfg(),
+        )
+        .await
+        .expect("delta push");
+        let name = backup::fetch::resolve_name(&store, "LATEST").await.unwrap();
+        if read_sentinel(&storage_dir, &name)
+            .sentinel
+            .increment_from
+            .as_deref()
+            == Some(parent.as_str())
+        {
+            delta = Some(name);
+            break;
+        }
+        delete_backup_files(&storage_dir, &name);
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+    let delta = delta?;
+    backup::push::handle(&s, store.clone(), full(), pg_cfg())
+        .await
+        .expect("baseline full");
+    let baseline = backup::fetch::resolve_name(&store, "LATEST").await.unwrap();
+    let d = restore_backup(&s, &store, &storage_dir, &delta, root.join("r_delta")).await;
+    let b = restore_backup(&s, &store, &storage_dir, &baseline, root.join("r_base")).await;
+    Some((d, b))
+}
+
+fn assert_same_file(delta: &std::path::Path, baseline: &std::path::Path, rel: &str, what: &str) {
+    let d = std::fs::read(delta.join(rel)).unwrap_or_default();
+    let b = std::fs::read(baseline.join(rel)).unwrap_or_default();
+    assert_eq!(
+        (d.len(), d == b),
+        (b.len(), true),
+        "{what}: delta restore of {rel} differs from full backup of same state"
+    );
+}
+
+/// VACUUM truncating a tail touched only by deletes must shrink the restored
+/// file, else deleted rows come back from the parent's tail pages
+async fn shrunk_tail(summaries: bool) {
+    let Some(_guard) = scenario_lock(summaries).await else {
+        return;
+    };
+    let psql = psql_runner();
+    let tbl = format!("walrus_shrink_{}", if summaries { "sum" } else { "walk" });
+    psql(&format!("DROP TABLE IF EXISTS {tbl}"));
+    psql(&format!(
+        "CREATE TABLE {tbl} (id int, v text) WITH (autovacuum_enabled=false)"
+    ));
+    psql(&format!(
+        "INSERT INTO {tbl} SELECT g, repeat('a', 200) FROM generate_series(1, 4000) g"
+    ));
+    // Settle so the later VACUUM touches only the tail: first pass freezes,
+    // second finishes bookkeeping the first left behind
+    psql(&format!("VACUUM (FREEZE) {tbl}"));
+    psql(&format!("VACUUM {tbl}"));
+    psql("CHECKPOINT");
+    let dir = tempfile::tempdir().unwrap();
+    let rel = psql(&format!("SELECT pg_relation_filepath('{tbl}')"));
+    let before: i64 = psql(&format!("SELECT pg_relation_size('{tbl}')"))
+        .parse()
+        .unwrap();
+    let Some((d, b)) = delta_vs_full(dir.path(), summaries, || {
+        // whole pages only, so no surviving page changes
+        psql(&format!(
+            "DELETE FROM {tbl} WHERE (ctid::text::point)[0] >= 30"
+        ));
+        psql(&format!("VACUUM {tbl}"));
+    })
+    .await
+    else {
+        eprintln!("note: summaries never covered delta start");
+        return;
+    };
+    let after: i64 = psql(&format!("SELECT pg_relation_size('{tbl}')"))
+        .parse()
+        .unwrap();
+    assert!(
+        after < before,
+        "VACUUM did not truncate {tbl}: {before} -> {after}"
+    );
+    assert_same_file(&d, &b, &rel, "shrunk tail");
+    psql(&format!("DROP TABLE IF EXISTS {tbl}"));
+}
+
+#[tokio::test]
+async fn delta_shrunk_tail_walk_against_live_pg() {
+    shrunk_tail(false).await;
+}
+
+#[tokio::test]
+async fn delta_shrunk_tail_summaries_against_live_pg() {
+    shrunk_tail(true).await;
+}
+
+/// Truncate then COPY regrow: bulk extension leaves never-logged zero pages at
+/// the tail, which must not take the parent's old tuples
+async fn regrown_after_truncate(summaries: bool) {
+    let Some(_guard) = scenario_lock(summaries).await else {
+        return;
+    };
+    let psql = psql_runner();
+    let tbl = format!("walrus_regrow_{}", if summaries { "sum" } else { "walk" });
+    psql(&format!("DROP TABLE IF EXISTS {tbl}"));
+    psql(&format!(
+        "CREATE TABLE {tbl} (id int, v text) WITH (autovacuum_enabled=false)"
+    ));
+    psql(&format!(
+        "INSERT INTO {tbl} SELECT g, repeat('a', 200) FROM generate_series(1, 8000) g"
+    ));
+    psql(&format!("VACUUM (FREEZE) {tbl}"));
+    psql(&format!("VACUUM {tbl}"));
+    psql("CHECKPOINT");
+    let dir = tempfile::tempdir().unwrap();
+    let rel = psql(&format!("SELECT pg_relation_filepath('{tbl}')"));
+    let Some((d, b)) = delta_vs_full(dir.path(), summaries, || {
+        psql(&format!("DELETE FROM {tbl}"));
+        psql(&format!("VACUUM {tbl}"));
+        psql(&format!("COPY {tbl} (id) FROM PROGRAM 'seq 1 30000'"));
+    })
+    .await
+    else {
+        eprintln!("note: summaries never covered delta start");
+        return;
+    };
+    assert_same_file(&d, &b, &rel, "regrown after truncate");
+    psql(&format!("DROP TABLE IF EXISTS {tbl}"));
+}
+
+#[tokio::test]
+async fn delta_regrown_walk_against_live_pg() {
+    regrown_after_truncate(false).await;
+}
+
+#[tokio::test]
+async fn delta_regrown_summaries_against_live_pg() {
+    regrown_after_truncate(true).await;
+}
+
+/// ALTER DATABASE SET TABLESPACE copies files without per-page WAL; changes made
+/// while moved away are logged under the other tablespace
+async fn moved_database(summaries: bool) {
+    let Some(_guard) = scenario_lock(summaries).await else {
+        return;
+    };
+    let psql = psql_runner();
+    let tag = if summaries { "sum" } else { "walk" };
+    let db = format!("walrus_movedb_{tag}");
+    let ts = format!("walrus_movets_{tag}");
+    let dir = tempfile::tempdir().unwrap();
+    let ts_dir = dir.path().join("ts");
+    std::fs::create_dir_all(&ts_dir).unwrap();
+    psql(&format!("DROP DATABASE IF EXISTS {db}"));
+    psql(&format!("DROP TABLESPACE IF EXISTS {ts}"));
+    psql(&format!("CREATE DATABASE {db}"));
+    psql(&format!(
+        "CREATE TABLESPACE {ts} LOCATION '{}'",
+        ts_dir.display()
+    ));
+    let in_db = psql_db(&db);
+    in_db("CREATE TABLE t (id int, v text) WITH (autovacuum_enabled=false)");
+    in_db("INSERT INTO t SELECT g, repeat('a', 200) FROM generate_series(1, 2000) g");
+    in_db("VACUUM (FREEZE) t");
+    psql("CHECKPOINT");
+    let rel = in_db("SELECT pg_relation_filepath('t')");
+    let Some((d, b)) = delta_vs_full(dir.path(), summaries, || {
+        psql(&format!("ALTER DATABASE {db} SET TABLESPACE {ts}"));
+        in_db("UPDATE t SET v = repeat('b', 200)");
+        psql(&format!("ALTER DATABASE {db} SET TABLESPACE pg_default"));
+        psql(&format!("DROP TABLESPACE {ts}"));
+    })
+    .await
+    else {
+        eprintln!("note: summaries never covered delta start");
+        return;
+    };
+    assert_eq!(rel, in_db("SELECT pg_relation_filepath('t')"));
+    assert_same_file(&d, &b, &rel, "moved database");
+    psql(&format!("DROP DATABASE IF EXISTS {db}"));
+}
+
+#[tokio::test]
+async fn delta_moved_database_walk_against_live_pg() {
+    moved_database(false).await;
+}
+
+#[tokio::test]
+async fn delta_moved_database_summaries_against_live_pg() {
+    moved_database(true).await;
 }

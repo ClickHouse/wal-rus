@@ -22,7 +22,7 @@
 //! RelFileNode. Block numbers in the delta map are global (segment id ×
 //! `BLOCKS_IN_REL_FILE` + intra-segment offset)
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -81,6 +81,20 @@ pub enum DeltaError {
 #[derive(Debug, Default, Clone)]
 pub struct PagedFileDeltaMap {
     by_rel: BTreeMap<RelFileNode, RoaringBitmap>,
+    /// Lowest truncation per rel: blocks from there up lost their history
+    limits: BTreeMap<RelFileNode, u32>,
+    /// `(spc, db)` created or copied in range, every file ships whole
+    whole_dbs: BTreeSet<(u32, u32)>,
+}
+
+/// What a delta must carry for one paged file
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileChange {
+    Unchanged,
+    Whole,
+    /// Segment-relative blocks within current file, possibly none when only
+    /// its size changed
+    Blocks(Vec<u32>),
 }
 
 impl PagedFileDeltaMap {
@@ -89,15 +103,20 @@ impl PagedFileDeltaMap {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_rel.is_empty()
+        self.by_rel.is_empty() && self.limits.is_empty() && self.whole_dbs.is_empty()
     }
 
     pub fn len(&self) -> usize {
         self.by_rel.values().map(|s| s.len() as usize).sum()
     }
 
+    /// Relfilenumber 0 marks a whole database, see walparser `created_database`
     pub fn add_location(&mut self, loc: BlockLocation) {
-        self.by_rel.entry(loc.rel).or_default().insert(loc.block_no);
+        if loc.rel.rel_node == 0 {
+            self.whole_dbs.insert((loc.rel.spc_node, loc.rel.db_node));
+        } else {
+            self.by_rel.entry(loc.rel).or_default().insert(loc.block_no);
+        }
     }
 
     pub fn add_locations(&mut self, locs: impl IntoIterator<Item = BlockLocation>) {
@@ -106,11 +125,22 @@ impl PagedFileDeltaMap {
         }
     }
 
-    /// Union `blocks` into rel's set, empty sets add no entry
+    /// Union `blocks` into rel's set, empty sets add no entry. Relfilenumber 0
+    /// marks a whole database, as in WAL summaries
     pub fn add_blocks(&mut self, rel: RelFileNode, blocks: RoaringBitmap) {
-        if !blocks.is_empty() {
+        if rel.rel_node == 0 {
+            self.whole_dbs.insert((rel.spc_node, rel.db_node));
+        } else if !blocks.is_empty() {
             *self.by_rel.entry(rel).or_default() |= blocks;
         }
+    }
+
+    /// Rel truncated to `limit` blocks, or created when 0
+    pub fn add_limit(&mut self, rel: RelFileNode, limit: u32) {
+        self.limits
+            .entry(rel)
+            .and_modify(|l| *l = (*l).min(limit))
+            .or_insert(limit);
     }
 
     /// Per-rel set union of another map. Disjoint LSN sub-ranges of one delta
@@ -119,6 +149,41 @@ impl PagedFileDeltaMap {
         for (rel, blocks) in other.by_rel {
             *self.by_rel.entry(rel).or_default() |= blocks;
         }
+        for (rel, limit) in other.limits {
+            self.add_limit(rel, limit);
+        }
+        self.whole_dbs.extend(other.whole_dbs);
+    }
+
+    /// Change for a paged file currently `file_blocks` long. Any tracked rel
+    /// gets an increment even with no blocks, so restore takes its new size
+    pub fn change_for(&self, path: &str, file_blocks: u32) -> Result<FileChange, DeltaError> {
+        let rel = get_rel_file_node_from(path)?;
+        if self.whole_dbs.contains(&(rel.spc_node, rel.db_node)) {
+            return Ok(FileChange::Whole);
+        }
+        let seg_lo = get_rel_file_id_from(path)? * BLOCKS_IN_REL_FILE;
+        let limit = self.limits.get(&rel).copied();
+        if limit.is_some_and(|l| l <= seg_lo) {
+            return Ok(FileChange::Whole);
+        }
+        let changed = self.blocks_for(path)?;
+        if changed.is_none() && limit.is_none() {
+            return Ok(FileChange::Unchanged);
+        }
+        let mut blocks: Vec<u32> = changed
+            .unwrap_or_default()
+            .into_iter()
+            .take_while(|b| *b < file_blocks)
+            .collect();
+        // blocks past truncation may hold zero-extended pages never WAL-logged
+        if let Some(from) = limit.map(|l| l - seg_lo)
+            && from < file_blocks
+        {
+            blocks.retain(|b| *b < from);
+            blocks.extend(from..file_blocks);
+        }
+        Ok(FileChange::Blocks(blocks))
     }
 
     /// Return the changed blocks for a paged-file path, ascending. Returns
@@ -268,6 +333,32 @@ pub struct PrevBackupInfo {
     /// that `wasInBase`; a relation created after the parent has no base file
     /// to apply onto, so it must ship in full. Empty if metadata is missing
     pub parent_files: Arc<HashSet<String>>,
+}
+
+impl PrevBackupInfo {
+    /// Usable base only when taken earlier on this cluster's current timeline.
+    /// PITR, failover or another cluster sharing the prefix fork history, so
+    /// WAL since the parent no longer describes this cluster's changes
+    pub fn is_base_for(&self, system_identifier: u64, timeline: u32, start_lsn: u64) -> bool {
+        let why = if self
+            .system_identifier
+            .is_some_and(|id| id != system_identifier)
+        {
+            "is from another cluster"
+        } else if self.timeline != timeline {
+            "is on another timeline"
+        } else if start_lsn <= self.start_lsn {
+            "does not precede this backup"
+        } else {
+            return true;
+        };
+        tracing::warn!(
+            target: "backup_push",
+            "delta parent {} {why}; producing a full backup",
+            self.name,
+        );
+        false
+    }
 }
 
 /// Configure delta vs full at the start of backup-push. Mirrors wal-g's
@@ -1178,6 +1269,58 @@ mod tests {
 
         let seg3 = m.blocks_for("base/16384/16385.3").unwrap().unwrap();
         assert!(seg3.is_empty()); // file has segment but no dirty blocks
+    }
+
+    #[test]
+    fn change_for_honours_truncation_and_whole_db() {
+        let rel = RelFileNode {
+            spc_node: DEFAULT_SPC_NODE,
+            db_node: 16384,
+            rel_node: 16385,
+        };
+        let path = "base/16384/16385";
+        let mut m = PagedFileDeltaMap::new();
+        assert_eq!(m.change_for(path, 8).unwrap(), FileChange::Unchanged);
+        m.add_location(BlockLocation { rel, block_no: 9 });
+        // shrank below its only changed block: still carries new size
+        assert_eq!(m.change_for(path, 8).unwrap(), FileChange::Blocks(vec![]));
+
+        let mut t = PagedFileDeltaMap::new();
+        t.add_location(BlockLocation { rel, block_no: 1 });
+        t.add_location(BlockLocation { rel, block_no: 5 });
+        t.add_limit(rel, 6);
+        t.add_limit(rel, 4);
+        t.add_limit(rel, 7);
+        assert_eq!(
+            t.change_for(path, 6).unwrap(),
+            FileChange::Blocks(vec![1, 4, 5])
+        );
+        assert_eq!(t.change_for(path, 3).unwrap(), FileChange::Blocks(vec![1]));
+        // limit inside segment 0 makes later segments whole
+        assert_eq!(
+            t.change_for("base/16384/16385.1", 2).unwrap(),
+            FileChange::Whole
+        );
+
+        let mut u = PagedFileDeltaMap::new();
+        u.add_limit(rel, 0);
+        assert!(!u.is_empty());
+        assert_eq!(u.change_for(path, 2).unwrap(), FileChange::Whole);
+
+        let mut db = PagedFileDeltaMap::new();
+        db.add_blocks(RelFileNode { rel_node: 0, ..rel }, RoaringBitmap::new());
+        assert!(!db.is_empty());
+        let mut merged = PagedFileDeltaMap::new();
+        merged.merge(db);
+        merged.merge(t);
+        assert_eq!(merged.change_for(path, 6).unwrap(), FileChange::Whole);
+        assert!(merged.change_for("base/1/2/3", 1).is_err());
+        let mut other_db = PagedFileDeltaMap::new();
+        other_db.add_location(BlockLocation::new(DEFAULT_SPC_NODE, 16384, 0, 0));
+        assert_eq!(
+            other_db.change_for("base/16384/1", 1).unwrap(),
+            FileChange::Whole
+        );
     }
 
     #[test]

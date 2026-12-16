@@ -218,11 +218,12 @@ pub async fn gaps_by_timeline(storage: DynStorage) -> Result<BTreeMap<u32, Vec<G
         .collect())
 }
 
-/// Helper for `wal-verify integrity`: every segment from each backup's
-/// start LSN forward through the latest archived segment must be present
+/// Helper for `wal-verify integrity`: every segment from backup's start LSN
+/// through its finish LSN & latest archived segment must be present
 pub async fn integrity_for_backup(
     storage: DynStorage,
     backup_start_lsn: u64,
+    backup_finish_lsn: u64,
     timeline: u32,
 ) -> Result<Vec<GapInfo>> {
     let segs_by_tli = list_segments(&storage).await?;
@@ -237,6 +238,11 @@ pub async fn integrity_for_backup(
     let seg_size = wal_segment_size();
     let mut gaps = Vec::new();
     let mut cursor = SegmentName::from_lsn(timeline, backup_start_lsn, seg_size);
+    let last_needed = SegmentName::from_lsn(
+        timeline,
+        backup_finish_lsn.saturating_sub(1).max(backup_start_lsn),
+        seg_size,
+    );
     // Backup WAL not archived yet, extent of gap unknown
     if cursor > end {
         return Ok(vec![GapInfo {
@@ -264,6 +270,14 @@ pub async fn integrity_for_backup(
             break;
         }
         cursor = cursor.next(seg_size);
+    }
+    // Sentinel lands before pg_backup_stop's segment is archived
+    if last_needed > end {
+        gaps.push(GapInfo {
+            from: end.next(seg_size).format(),
+            to: "n/a".into(),
+            missing: 0,
+        });
     }
     Ok(gaps)
 }
@@ -463,7 +477,7 @@ mod tests {
             .await
             .unwrap();
         // timeline 9 has no archived segments at all
-        let gaps = integrity_for_backup(store, 0, 9).await.unwrap();
+        let gaps = integrity_for_backup(store, 0, 0, 9).await.unwrap();
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].from, "n/a");
         assert_eq!(gaps[0].missing, 0);
@@ -478,9 +492,19 @@ mod tests {
             .await
             .unwrap();
         let lsn = 3 * wal_segment_size();
-        let gaps = integrity_for_backup(store, lsn, 1).await.unwrap();
+        let gaps = integrity_for_backup(store.clone(), lsn, lsn, 1)
+            .await
+            .unwrap();
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].from, "000000010000000000000003");
+        assert_eq!(gaps[0].to, "n/a");
+
+        // start archived, finish segment not yet
+        let gaps = integrity_for_backup(store, wal_segment_size(), lsn + 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].from, "000000010000000000000002");
         assert_eq!(gaps[0].to, "n/a");
     }
 

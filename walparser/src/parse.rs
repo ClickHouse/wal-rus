@@ -421,20 +421,22 @@ pub fn for_each_block_location_in_record<F: FnMut(BlockLocation)>(
     {
         return Ok(());
     }
-    let body_len = header.total_record_length as usize - X_LOG_RECORD_HEADER_SIZE;
+    let total_len = header.total_record_length as usize;
+    let body_len = total_len - X_LOG_RECORD_HEADER_SIZE;
     let mut c = HdrCursor::new(buf, body_len);
     let mut last_rel: Option<RelFileNode> = None;
     let mut max_block_id: i32 = -1;
+    let mut main_len = 0;
     while c.remaining > 0 {
         let block_id = c.read_u8("blockId")?;
         match block_id {
             XLR_BLOCK_ID_DATA_SHORT => {
-                let len = c.read_u8("mainDataLen8")?;
-                c.shrink(len as usize)?;
+                main_len = c.read_u8("mainDataLen8")? as usize;
+                c.shrink(main_len)?;
             }
             XLR_BLOCK_ID_DATA_LONG => {
-                let len = c.read_u32("mainDataLen32")?;
-                c.shrink(len as usize)?;
+                main_len = c.read_u32("mainDataLen32")? as usize;
+                c.shrink(main_len)?;
             }
             XLR_BLOCK_ID_ORIGIN => {
                 let _ = c.read_u16("origin")?;
@@ -448,7 +450,38 @@ pub fn for_each_block_location_in_record<F: FnMut(BlockLocation)>(
             }
         }
     }
+    // main data trails every block payload
+    let main_data = record_data
+        .get(total_len - main_len..total_len)
+        .unwrap_or_default();
+    if let Some(loc) = created_database(&header, main_data) {
+        f(loc);
+    }
     Ok(())
+}
+
+const XLOG_DBASE_CREATE_FILE_COPY: u8 = 0x00;
+const XLOG_DBASE_CREATE_WAL_LOG: u8 = 0x10;
+
+/// CREATE DATABASE and ALTER DATABASE SET TABLESPACE write a database's files
+/// without block refs. Reported as a location with relfilenumber 0, which no
+/// block ref carries, so every file of that database counts as changed
+fn created_database(header: &XLogRecordHeader, main_data: &[u8]) -> Option<BlockLocation> {
+    if header.resource_manager_id != RmId::Dbase as u8
+        || !matches!(
+            header.info & !XLR_INFO_MASK,
+            XLOG_DBASE_CREATE_FILE_COPY | XLOG_DBASE_CREATE_WAL_LOG
+        )
+    {
+        return None;
+    }
+    // both records lead with db_id, tablespace_id
+    let oid = |at: usize| {
+        Some(u32::from_le_bytes(
+            main_data.get(at..at + 4)?.try_into().ok()?,
+        ))
+    };
+    Some(BlockLocation::new(oid(4)?, oid(0)?, 0, 0))
 }
 
 // ─── page helpers ───────────────────────────────────────────────────────────
@@ -567,6 +600,7 @@ pub fn extract_block_locations(records: &[XLogRecord<'_>]) -> Vec<BlockLocation>
         for b in &r.blocks {
             out.push(b.header.location);
         }
+        out.extend(created_database(&r.header, &r.main_data));
     }
     out
 }
@@ -575,6 +609,43 @@ pub fn extract_block_locations(records: &[XLogRecord<'_>]) -> Vec<BlockLocation>
 mod tests {
     use super::*;
     use crate::types::{RmId, X_LOG_SWITCH};
+
+    fn dbase_record(info: u8, main: &[u8]) -> Vec<u8> {
+        let total = X_LOG_RECORD_HEADER_SIZE + 2 + main.len();
+        let mut r = encode_record_header(&XLogRecordHeader {
+            total_record_length: total as u32,
+            info,
+            resource_manager_id: RmId::Dbase as u8,
+            ..Default::default()
+        });
+        r.extend_from_slice(&[XLR_BLOCK_ID_DATA_SHORT, main.len() as u8]);
+        r.extend_from_slice(main);
+        r
+    }
+
+    #[test]
+    fn created_database_reported_as_rel_zero() {
+        // db_id 16500, tablespace_id 16400, then copy source
+        let main: Vec<u8> = [16500u32, 16400, 1, 1663]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let want = vec![BlockLocation::new(16400, 16500, 0, 0)];
+        for info in [XLOG_DBASE_CREATE_FILE_COPY, XLOG_DBASE_CREATE_WAL_LOG] {
+            let rec = dbase_record(info, &main);
+            let mut got = Vec::new();
+            for_each_block_location_in_record(&rec, |l| got.push(l)).unwrap();
+            assert_eq!(got, want);
+            let parsed = parse_record_from_bytes(&rec).unwrap();
+            assert_eq!(extract_block_locations(&[parsed]), want);
+        }
+        // drop, or truncated main data, reports nothing
+        for rec in [dbase_record(0x20, &main), dbase_record(0, &main[..6])] {
+            let mut got = Vec::new();
+            for_each_block_location_in_record(&rec, |l| got.push(l)).unwrap();
+            assert!(got.is_empty());
+        }
+    }
 
     pub(crate) fn encode_record_header(h: &XLogRecordHeader) -> Vec<u8> {
         let mut v = Vec::with_capacity(X_LOG_RECORD_HEADER_SIZE);

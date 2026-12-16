@@ -103,6 +103,9 @@ pub fn read_for_range(
     let mut delta = PagedFileDeltaMap::new();
     for (key, st) in state {
         if key.fork_num == MAIN_FORK_NUM {
+            if let Some(limit) = st.limit {
+                delta.add_limit(key.rel, limit);
+            }
             delta.add_blocks(key.rel, st.blocks);
         }
     }
@@ -120,6 +123,8 @@ struct RelForkState {
     /// Set of changed block numbers in this rel/fork. Ranges past the
     /// observed limit_block get pruned via `prune_above`
     blocks: RoaringBitmap,
+    /// Lowest truncation seen, 0 for creation
+    limit: Option<u32>,
 }
 
 impl RelForkState {
@@ -301,6 +306,7 @@ fn parse_chunks(
     // Truncation: drop accumulated blocks >= limit_block (only when set)
     if limit_block != INVALID_BLOCK_NUMBER {
         st.prune_above(limit_block);
+        st.limit = Some(st.limit.map_or(limit_block, |l| l.min(limit_block)));
     }
     if nchunks == 0 {
         return Ok(());
@@ -361,6 +367,7 @@ impl Crc32cHasher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pg::backup::delta::FileChange;
     use std::io::Write;
 
     /// Hand-build a 24-byte serialized entry
@@ -737,6 +744,7 @@ mod tests {
             )
             .entry_array(1663, 16385, 100, 2, INVALID_BLOCK_NUMBER, &[7, 8])
             .entry_no_chunks(1663, 16385, 101, MAIN_FORK_NUM, 0)
+            .entry_no_chunks(1663, 16390, 0, MAIN_FORK_NUM, 0)
             .finish();
         // filename must cover [0x100, 0x200) on timeline 1
         let fname = "0000000100000000000001000000000000000200.summary";
@@ -754,6 +762,10 @@ mod tests {
             "vm fork must be excluded"
         );
         assert_eq!(m.blocks_for("base/16385/101").unwrap(), None);
+        // created rel, and database created by copy, ship whole
+        for path in ["base/16385/101", "base/16390/5"] {
+            assert_eq!(m.change_for(path, 3).unwrap(), FileChange::Whole);
+        }
     }
 
     #[test]
