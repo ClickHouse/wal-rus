@@ -36,7 +36,7 @@ use crate::pg::backup::page_verify::{PageChecker, VerifyOpts, VerifyingReader};
 use crate::pg::backup::push_common::{self, Finalize, PushArgs};
 use crate::pg::backup::tar_streamer::{
     DeltaClass, DeltaContext, IncrementBodyReader, PG_PAGE_HEADER_SIZE, PartWriter, ZERO_PAGE,
-    classify_for_delta, increment_class_for_blocks, page_changed_since,
+    classify_for_delta, increment_header, page_changed_since,
 };
 use crate::pg::backup::tarball::{Entry, Kind, Writer, poll_read_via_fill_buf};
 use crate::pg::backup::{
@@ -239,8 +239,6 @@ pub async fn handle(
     )
     .await
     .context("read system_identifier")?;
-    let timeline =
-        query_u64(&mut conn, "SELECT timeline_id FROM pg_control_checkpoint()").await? as u32;
     let data_directory = pgdata
         .canonicalize()
         .unwrap_or_else(|_| pgdata.clone())
@@ -262,6 +260,10 @@ pub async fn handle(
     // pg_backup_start brackets the copy; the session must stay open until stop
     let label = format!("walrus {}", Timestamp::now().basic());
     let start_lsn = backup_start(&mut conn, &label, args.fast_checkpoint).await?;
+    // Backup start checkpoint (or restartpoint) is what backup_label names, an
+    // earlier read can predate a promotion's first checkpoint
+    let timeline =
+        query_u64(&mut conn, "SELECT timeline_id FROM pg_control_checkpoint()").await? as u32;
     tracing::info!(
         target: "backup_push",
         "pg_backup_start: lsn={} timeline={}",
@@ -281,6 +283,7 @@ pub async fn handle(
         &args,
         increment_format,
         pgdata.as_path(),
+        system_identifier,
         timeline,
         start_lsn,
     )
@@ -630,35 +633,12 @@ async fn append_entry(
             };
 
             // Filter only drops in order, so equal counts ⇒ unchanged set: keep
-            // original header. Otherwise re-encode
+            // original header. Otherwise re-encode, even when empty so restore
+            // still takes the file's new size
             if kept.len() != cand_count {
-                match increment_class_for_blocks(format, e.size, kept) {
-                    DeltaClass::Increment {
-                        header_bytes: h,
-                        blocks: b,
-                        total_size: t,
-                    } => {
-                        header_bytes = h;
-                        blocks = b;
-                        total_size = t;
-                    }
-                    _ => {
-                        res.files.insert(
-                            e.tar_path.clone(),
-                            FileDescription {
-                                is_incremented: false,
-                                is_skipped: true,
-                                mtime: mtime_dt(e.mtime),
-                                updates_count: 0,
-                                corrupt_blocks: None,
-                            },
-                        );
-                        return Ok(false);
-                    }
-                }
-            } else {
-                blocks = kept;
+                (header_bytes, total_size) = increment_header(format, e.size, &kept);
             }
+            blocks = kept;
 
             // increment input reads every page up to last target, so all get checked
             let mut file = VerifyingReader::new(
@@ -902,7 +882,14 @@ fn walk_data_dir(
 }
 
 fn walk_dir(dir: &Path, rel_prefix: &str, out: &mut WalkSink) -> Result<()> {
-    let read = std::fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))?;
+    let read = match std::fs::read_dir(dir) {
+        Ok(read) => read,
+        // dropped database or tablespace, WAL replay removes it anyway
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !rel_prefix.is_empty() => {
+            return Ok(());
+        }
+        Err(e) => return Err(e).with_context(|| format!("read_dir {}", dir.display())),
+    };
     for entry in read {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -924,6 +911,20 @@ fn walk_dir(dir: &Path, rel_prefix: &str, out: &mut WalkSink) -> Result<()> {
                     .with_context(|| format!("readlink {}", abs.display()))?;
                 out.tablespaces.push((oid, target.display().to_string()));
                 walk_dir(&target, &rel, out)?;
+            } else if rel == "pg_wal"
+                && let Ok(meta) = std::fs::metadata(&abs)
+                && meta.is_dir()
+            {
+                // initdb --waldir links pg_wal elsewhere, PG won't start without
+                // it, so emit empty dir like BASE_BACKUP does
+                out.batcher.push(WalkEntry {
+                    kind: EntryKind::Dir,
+                    tar_path: rel,
+                    abs,
+                    size: 0,
+                    mode: meta.permissions().mode(),
+                    mtime: mtime_secs(&meta),
+                })?;
             }
             continue;
         }
@@ -1052,17 +1053,11 @@ async fn build_delta_context(
     args: &PushArgs,
     increment_format: IncrementFormat,
     pgdata: &Path,
+    system_identifier: u64,
     timeline: u32,
     start_lsn: u64,
 ) -> Option<DeltaContext> {
-    let p = parent?;
-    if start_lsn <= p.start_lsn {
-        tracing::warn!(
-            target: "backup_push",
-            "new start LSN <= parent; producing a full backup",
-        );
-        return None;
-    }
+    let p = parent.filter(|p| p.is_base_for(system_identifier, timeline, start_lsn))?;
     let map = if args.delta_from_wal_summaries {
         push_common::build_delta_map_from_summaries(
             settings,
@@ -1264,6 +1259,43 @@ mod tests {
 
         let pg_wal = entries.iter().find(|e| e.tar_path == "pg_wal").unwrap();
         assert!(matches!(pg_wal.kind, EntryKind::Dir));
+    }
+
+    #[tokio::test]
+    async fn walk_skips_vanished_tablespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pgdata");
+        write_file(&root, "PG_VERSION", b"16");
+        std::fs::create_dir_all(root.join("pg_tblspc")).unwrap();
+        let gone = dir.path().join("dropped");
+        std::os::unix::fs::symlink(&gone, root.join("pg_tblspc/16384")).unwrap();
+        let (entries, meta) = walk_collect(&root, u64::MAX).await;
+        assert_eq!(entries.len(), 2, "PG_VERSION & pg_tblspc");
+        assert_eq!(meta.tablespaces, [(16384, gone.display().to_string())]);
+    }
+
+    #[tokio::test]
+    async fn walk_keeps_symlinked_pg_wal_as_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pgdata");
+        write_file(&root, "PG_VERSION", b"16");
+        write_file(dir.path(), "wal/000000010000000000000001", b"walseg");
+        write_file(dir.path(), "elsewhere", b"");
+        std::os::unix::fs::symlink(dir.path().join("wal"), root.join("pg_wal")).unwrap();
+        // other links, and pg_wal linked to a file, stay dropped
+        std::os::unix::fs::symlink(dir.path().join("wal"), root.join("other")).unwrap();
+        let file_root = dir.path().join("filelink");
+        write_file(&file_root, "PG_VERSION", b"16");
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), file_root.join("pg_wal")).unwrap();
+
+        let (entries, _) = walk_collect(&root, u64::MAX).await;
+        let mut paths: Vec<&str> = entries.iter().map(|e| e.tar_path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["PG_VERSION", "pg_wal"]);
+        let pg_wal = entries.iter().find(|e| e.tar_path == "pg_wal").unwrap();
+        assert!(matches!(pg_wal.kind, EntryKind::Dir));
+        let (entries, _) = walk_collect(&file_root, u64::MAX).await;
+        assert_eq!(entries.len(), 1);
     }
 
     /// pg_tblspc/<oid> symlinks: record (oid, on-disk target) and remap the
@@ -1569,7 +1601,7 @@ mod tests {
             "base/16384/16400",
             &paged_file_with_lsns(&[100, 150, 100, 300]),
         );
-        // skipped: only dirty block 1 (lsn 150 < 200) settled below parent
+        // emptied: only dirty block 1 (lsn 150 < 200) settled below parent
         write_file(&root, "base/16384/16401", &paged_file_with_lsns(&[50, 150]));
 
         let mut map = PagedFileDeltaMap::new();
@@ -1619,14 +1651,15 @@ mod tests {
         .await
         .unwrap();
 
-        // 16400 trimmed to an increment; 16401 settled-only ⇒ skipped
-        let m400 = res.files.get("base/16384/16400").expect("16400 meta");
-        assert!(m400.is_incremented && !m400.is_skipped);
-        let m401 = res.files.get("base/16384/16401").expect("16401 meta");
-        assert!(m401.is_skipped && !m401.is_incremented);
+        // 16400 trimmed; 16401 settled-only still increments to carry its size
+        for f in ["base/16384/16400", "base/16384/16401"] {
+            let m = res.files.get(f).expect("meta");
+            assert!(m.is_incremented && !m.is_skipped, "{f}");
+        }
 
-        // Decode the 16400 increment from the emitted parts: only block 3 survives
+        // Decode increments from the emitted parts: only block 3 survives
         let mut inc_blocks = None;
+        let mut emptied = None;
         for file_no in 1..=res.max_file_no {
             let key = tar_part_key(name, file_no, "");
             let mut bytes = Vec::new();
@@ -1645,12 +1678,16 @@ mod tests {
                     e.read_to_end(&mut body).unwrap();
                     let h = read_increment_header(&body[..]).unwrap();
                     inc_blocks = Some(h.blocks);
+                } else if e.path().unwrap().to_string_lossy() == "base/16384/16401" {
+                    let mut body = Vec::new();
+                    e.read_to_end(&mut body).unwrap();
+                    let h = read_increment_header(&body[..]).unwrap();
+                    emptied = Some((h.blocks, h.file_size));
                 }
-                // 16401 was skipped: it must not appear in any part
-                assert_ne!(e.path().unwrap().to_string_lossy(), "base/16384/16401");
             }
         }
         assert_eq!(inc_blocks, Some(vec![3]), "settled block 1 must be trimmed");
+        assert_eq!(emptied, Some((vec![], 2 * 8192)));
     }
 
     use crate::pg::backup::test_fixtures::{Op, fault_store, fs_store, put_sentinel, trace_all};
@@ -2150,7 +2187,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = fs_store(dir.path());
         let (settings, args) = (Settings::default(), PushArgs::default());
-        let build = |p, start| {
+        let build = |p, tli, start| {
             build_delta_context(
                 &settings,
                 &store,
@@ -2158,15 +2195,24 @@ mod tests {
                 &args,
                 IncrementFormat::Wi1,
                 dir.path(),
-                1,
+                7,
+                tli,
                 start,
             )
         };
         let parent = sample_parent(START_LSN);
+        let other_cluster = delta::PrevBackupInfo {
+            system_identifier: Some(8),
+            ..sample_parent(START_LSN)
+        };
         // new start not past parent
-        assert!(build(&parent, START_LSN).await.is_none());
+        assert!(build(&parent, 1, START_LSN).await.is_none());
+        // forked history: restored to new timeline, or another cluster
+        let later = START_LSN + (32 << 20);
+        assert!(build(&parent, 2, later).await.is_none());
+        assert!(build(&other_cluster, 1, later).await.is_none());
         // no WAL anywhere for the range
-        assert!(build(&parent, START_LSN + (32 << 20)).await.is_none());
+        assert!(build(&parent, 1, later).await.is_none());
     }
 
     /// Restore owner permissions so tempdir cleanup can recurse

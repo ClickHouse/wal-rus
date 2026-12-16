@@ -1,7 +1,7 @@
 //! wal-verify: two-mode WAL archive sanity check
 //!
-//! - integrity: every segment from the latest backup's start LSN through the
-//!   freshest archived segment on the same timeline must be present
+//! - integrity: every segment from the latest backup's start LSN through its
+//!   finish LSN & freshest archived segment on same timeline must be present
 //! - timeline: HEAD timeline (newest archived segment) must match the latest
 //!   backup's timeline; mismatch implies a missed promotion or a deleted
 //!   backup that bumped the chain
@@ -130,7 +130,8 @@ pub async fn check_integrity(storage: DynStorage) -> Result<IntegrityReport> {
             gaps: Vec::new(),
         });
     };
-    let gaps = show::integrity_for_backup(storage, start.get(), timeline).await?;
+    let finish = latest.finish_lsn.map_or(0, NonZeroU64::get);
+    let gaps = show::integrity_for_backup(storage, start.get(), finish, timeline).await?;
     let status = if gaps.is_empty() {
         ReportStatus::Ok
     } else {

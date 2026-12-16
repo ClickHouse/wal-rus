@@ -5,7 +5,7 @@
 //! pg_control.tar applies last (sorted in `list_tar_parts`) so an
 //! interrupted restore can't leave a stale pg_control behind
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -106,10 +106,17 @@ pub async fn handle_with_args(
 
     let download_concurrency = settings.download_concurrency.max(1);
 
+    // Files deleted before leaf must not come back from ancestors, like
+    // wal-g's GetFilesToUnwrap
+    let mut leaf_files =
+        fetch_file_list(&storage, &chain.last().expect("chain has leaf").0).await?;
+    let keep = (!leaf_files.is_empty()).then(|| Arc::new(leaf_files.keys().cloned().collect()));
+
     // Chain steps stay sequential: a delta's increments apply in place onto
     // the file the parent step wrote, so leaf-after-root ordering is a hard
     // dependency. Concurrency is confined to one backup's data parts
-    for (name, _) in &chain {
+    for (step, (name, _)) in chain.iter().enumerate() {
+        let is_leaf = step + 1 == chain.len();
         let parts = list_tar_parts(&storage, name).await?;
         if parts.is_empty() {
             bail!(
@@ -121,12 +128,23 @@ pub async fn handle_with_args(
         // need apply_increment_in_place rather than overwrite. Pulled once
         // per backup; small (~hundreds of KB even for big clusters). Arc'd so
         // the per-part tasks share one copy instead of cloning the set
-        let incremented = Arc::new(fetch_incremented_set(&storage, name).await?);
+        let files = if is_leaf {
+            std::mem::take(&mut leaf_files)
+        } else {
+            fetch_file_list(&storage, name).await?
+        };
+        let files = Arc::new(StepFiles {
+            incremented: files
+                .into_iter()
+                .filter_map(|(k, inc)| inc.then_some(k))
+                .collect(),
+            keep: keep.clone().filter(|_| !is_leaf),
+        });
         tracing::info!(
             target: "backup_fetch",
             "found {} tar part(s) for {name} ({} incremented file(s), download_concurrency={download_concurrency})",
             parts.len(),
-            incremented.len(),
+            files.incremented.len(),
         );
 
         // pg_control parts (sorted last by list_tar_parts) must apply strictly
@@ -143,17 +161,15 @@ pub async fn handle_with_args(
             let settings = settings.clone();
             let storage = storage.clone();
             let dst = dst.to_path_buf();
-            let incremented = incremented.clone();
+            let files = files.clone();
             tasks
-                .spawn(
-                    async move { unpack_part(&settings, &storage, &key, &dst, incremented).await },
-                )
+                .spawn(async move { unpack_part(&settings, &storage, &key, &dst, files).await })
                 .await?;
         }
         tasks.join().await?;
 
         for key in control {
-            unpack_part(settings, &storage, &key, dst, incremented.clone()).await?;
+            unpack_part(settings, &storage, &key, dst, files.clone()).await?;
         }
     }
     Ok(())
@@ -188,28 +204,34 @@ async fn build_chain(
     Ok(out)
 }
 
-async fn fetch_incremented_set(storage: &DynStorage, name: &str) -> Result<HashSet<String>> {
+/// Which tar entries one chain step writes & how
+#[derive(Default)]
+struct StepFiles {
+    incremented: HashSet<String>,
+    /// Leaf's file list while restoring an ancestor
+    keep: Option<Arc<HashSet<String>>>,
+}
+
+/// Relative path → incremented, from files_metadata.json
+async fn fetch_file_list(storage: &DynStorage, name: &str) -> Result<HashMap<String, bool>> {
     let key = files_metadata_key(name);
     // Older backups may omit files_metadata.json; treat any load failure as
     // empty rather than propagating (matches wal-g's tolerant behaviour)
     let meta: FilesMetadataDto = match crate::pg::backup::load_json(storage, &key, 4096).await {
         Ok(m) => m,
-        Err(_) => return Ok(HashSet::new()),
+        Err(_) => return Ok(HashMap::new()),
     };
     Ok(meta
         .files
         .into_iter()
-        .filter_map(|(k, v)| {
+        .map(|(k, v)| {
             // wal-g records files_metadata keys with a leading `/`
             // (`GetFileRelPath`), but extraction keys off the leading-slash-
             // stripped tar path. Normalize identically so the lookup hits;
             // otherwise wal-g increments are written out as their raw wi1
             // bytes, corrupting the file (garbage page header)
-            v.is_incremented.then(|| {
-                strip_to_relative(Path::new(&k))
-                    .to_string_lossy()
-                    .into_owned()
-            })
+            let rel = strip_to_relative(Path::new(&k));
+            (rel.to_string_lossy().into_owned(), v.is_incremented)
         })
         .collect())
 }
@@ -311,7 +333,7 @@ async fn unpack_part(
     storage: &DynStorage,
     key: &str,
     dst: &Path,
-    incremented: Arc<HashSet<String>>,
+    files: Arc<StepFiles>,
 ) -> Result<()> {
     let method = method_from_key(key);
     let body = storage
@@ -325,7 +347,7 @@ async fn unpack_part(
     // Servers before PG15 stream tarballs without end marker
     let mut reader = Reader::new(decoded).allow_missing_end_marker();
     while let Some((entry, body)) = reader.next().await.context("read tar entry")? {
-        unpack_entry(entry, body, dst, &incremented)
+        unpack_entry(entry, body, dst, &files)
             .await
             .with_context(|| format!("unpack {key}"))?;
     }
@@ -341,7 +363,7 @@ async fn unpack_entry<R>(
     entry: Entry,
     mut body: Body<'_, R>,
     dst: &Path,
-    incremented: &HashSet<String>,
+    files: &StepFiles,
 ) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send,
@@ -401,7 +423,10 @@ where
     }
 
     let path_key = rel.to_string_lossy().into_owned();
-    let is_increment = incremented.contains(&path_key);
+    if files.keep.as_ref().is_some_and(|k| !k.contains(&path_key)) {
+        return Ok(());
+    }
+    let is_increment = files.incremented.contains(&path_key);
     let target = target.clone();
     let mode = entry.mode;
     let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(4);
@@ -507,8 +532,11 @@ mod tests {
 
         let restore = dir.path().join("restore");
         let settings = Settings::default();
-        let incremented = Arc::new(HashSet::from(["base/16384/16385".to_string()]));
-        let err = unpack_part(&settings, &storage, key, &restore, incremented)
+        let files = Arc::new(StepFiles {
+            incremented: HashSet::from(["base/16384/16385".to_string()]),
+            keep: None,
+        });
+        let err = unpack_part(&settings, &storage, key, &restore, files)
             .await
             .unwrap_err();
         let msg = format!("{err:#}");
@@ -551,7 +579,7 @@ mod tests {
 
         let restore = dir.path().join("restore");
         let settings = Settings::default();
-        unpack_part(&settings, &storage, key, &restore, Arc::new(HashSet::new()))
+        unpack_part(&settings, &storage, key, &restore, Arc::default())
             .await
             .unwrap();
 
@@ -590,8 +618,11 @@ mod tests {
     async fn unpack(s: &DynStorage, tar: Vec<u8>, dst: &Path, incremented: &[&str]) -> Result<()> {
         let key = "basebackups_005/base_t/tar_partitions/part_001.tar";
         put_bytes(s, key, tar).await;
-        let set = incremented.iter().map(|p| p.to_string()).collect();
-        unpack_part(&Settings::default(), s, key, dst, Arc::new(set)).await
+        let files = StepFiles {
+            incremented: incremented.iter().map(|p| p.to_string()).collect(),
+            keep: None,
+        };
+        unpack_part(&Settings::default(), s, key, dst, Arc::new(files)).await
     }
 
     #[tokio::test]
@@ -651,6 +682,52 @@ mod tests {
         }
         let err = build_chain(&s, "c0").await.unwrap_err();
         assert!(err.to_string().contains("longer than 64"), "{err:#}");
+    }
+
+    /// File dropped between full & delta stays gone, file list keys carry
+    /// wal-g's leading slash
+    #[tokio::test]
+    async fn chain_restore_drops_files_absent_from_leaf() {
+        use crate::pg::backup::FileDescription;
+        use tar::EntryType::Regular;
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(dir.path());
+        let (root, leaf) = (
+            "base_000000010000000000000002",
+            "base_000000010000000000000004_D_2",
+        );
+        put_sentinel(&s, root, &BackupSentinelDtoV2::default()).await;
+        let delta = BackupSentinelDtoV2 {
+            sentinel: BackupSentinelDto {
+                increment_from: Some(root.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        put_sentinel(&s, leaf, &delta).await;
+        let part = |name| format!("{}/part_001.tar", tar_partitions_prefix(name));
+        let tar = tar_with(&[
+            ("base/1/100", Regular, "", b"old"),
+            ("base/1/200", Regular, "", b"gone"),
+        ]);
+        put_bytes(&s, &part(root), tar).await;
+        put_bytes(
+            &s,
+            &part(leaf),
+            tar_with(&[("base/1/100", Regular, "", b"new")]),
+        )
+        .await;
+        let meta = FilesMetadataDto {
+            files: [("/base/1/100".to_string(), FileDescription::default())].into(),
+            ..Default::default()
+        };
+        let body = serde_json::to_vec(&meta).unwrap();
+        put_bytes(&s, &files_metadata_key(leaf), body).await;
+
+        let dst = dir.path().join("restore");
+        handle(&Settings::default(), s, leaf, &dst).await.unwrap();
+        assert_eq!(std::fs::read(dst.join("base/1/100")).unwrap(), b"new");
+        assert!(!dst.join("base/1/200").exists());
     }
 
     #[tokio::test]

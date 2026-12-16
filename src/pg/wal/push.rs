@@ -11,6 +11,7 @@ use crate::config::Settings;
 use crate::pg;
 use crate::storage::DynStorage;
 
+use super::download;
 use super::segment::{is_history_filename, is_wal_filename};
 use crate::pg::backup::wal_delta;
 
@@ -41,21 +42,32 @@ pub async fn handle(settings: &Settings, storage: DynStorage, src_path: &Path) -
 
     // history files: always idempotent — PG can rewrite the same .history after
     // a promotion. wal segments: gated by WALG_PREVENT_WAL_OVERWRITE.
+    // Probe every codec: archive written under another WALG_COMPRESSION_METHOD,
+    // or by wal-g which compresses history, still counts as present
     let must_compare = history || settings.prevent_wal_overwrite;
-    if must_compare && storage.exists(&key).await.context("check existence")? {
-        let matches = compare_existing(settings, &storage, &key, method, src_path)
+    let existing = if must_compare {
+        match download::open_object(storage.as_ref(), &name, method).await {
+            Ok(found) => Some(found),
+            Err(e) if e.is::<download::ArchiveNotFound>() => None,
+            Err(e) => return Err(e.context("check existence")),
+        }
+    } else {
+        None
+    };
+    if let Some((existing_key, existing_method, body)) = existing {
+        let matches = compare_existing(settings, body, existing_method, src_path)
             .await
-            .with_context(|| format!("content-compare {key}"))?;
+            .with_context(|| format!("content-compare {existing_key}"))?;
         if matches {
             tracing::info!(
                 target: "wal_push",
-                "{key} already archived with identical bytes; skipping upload"
+                "{existing_key} already archived with identical bytes; skipping upload"
             );
             maybe_record_delta(settings, &storage, src_path, &name).await;
             promote_ready_to_done(src_path, &name).await;
             return Ok(());
         }
-        bail!("WAL {key} already present with different bytes (prevent-wal-overwrite)");
+        bail!("WAL {existing_key} already present with different bytes (prevent-wal-overwrite)");
     }
 
     let file = fs::File::open(src_path)
@@ -117,12 +129,10 @@ async fn maybe_record_delta(
 /// so a 16 MB segment doesn't materialize in memory
 async fn compare_existing(
     settings: &Settings,
-    storage: &DynStorage,
-    key: &str,
+    remote: compression::AsyncReader,
     method: compression::Method,
     src_path: &Path,
 ) -> Result<bool> {
-    let remote = storage.get(key).await.context("get for compare")?;
     let decrypted = settings.decrypt(remote);
     let mut decoded = compression::decode(method, decrypted);
     let mut local = fs::File::open(src_path)
@@ -214,7 +224,7 @@ mod tests {
         let history = dir.path().join("00000002.history");
         fs::write(&history, b"tli").await.unwrap();
         let e = push(&refuse_get, history).await.unwrap_err();
-        assert!(e.to_string().starts_with("content-compare"), "{e}");
+        assert!(e.to_string().starts_with("check existence"), "{e}");
         let gone = dir.path().join("gone/00000002.history");
         let e = push(&s, gone).await.unwrap_err();
         assert!(format!("{e:#}").contains("for compare"), "{e:#}");
@@ -242,6 +252,22 @@ mod tests {
         };
         handle(&settings, s, &pg_wal.join(name)).await.unwrap();
         assert!(pg_wal.join(format!("archive_status/{name}.ready")).exists());
+    }
+
+    #[tokio::test]
+    async fn overwrite_guard_sees_other_codec() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(&dir.path().join("store"));
+        let name = "000000010000000000000004";
+        put_bytes(&s, &format!("wal_005/{name}"), b"old".to_vec()).await;
+        let seg = dir.path().join(name);
+        fs::write(&seg, b"new").await.unwrap();
+        let settings = Settings {
+            prevent_wal_overwrite: true,
+            ..Default::default()
+        };
+        let e = handle(&settings, s, &seg).await.unwrap_err();
+        assert!(e.to_string().contains("different bytes"), "{e}");
     }
 
     #[tokio::test]

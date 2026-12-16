@@ -137,6 +137,7 @@ pub(super) async fn finalize_backup(f: Finalize<'_>) -> Result<()> {
     if args.wait_for_archive {
         wait_for_wal_archive(storage, &backup_name, start_lsn, end_lsn).await?;
     }
+    ensure_not_swept(storage, &backup_name).await?;
 
     // Emit files_metadata.json sidecar
     let files_meta = FilesMetadataDto {
@@ -197,6 +198,10 @@ pub(super) async fn finalize_backup(f: Finalize<'_>) -> Result<()> {
     };
 
     upload_json(storage, &metadata_key(&backup_name), &meta).await?;
+    storage
+        .delete(&wal_marker_key(&backup_name))
+        .await
+        .context("delete WAL marker")?;
     upload_json(storage, &sentinel_key(&backup_name), &v2).await?;
 
     tracing::info!(
@@ -212,8 +217,9 @@ pub(super) async fn finalize_backup(f: Finalize<'_>) -> Result<()> {
 }
 
 /// Claim `name` before uploading data so pushes landing on one start LSN can't
-/// overwrite each other. No-op on backends without atomic create. Mirrors
-/// wal-g's reserveBackupName, so either tool sees the other's claims
+/// overwrite each other, claim skipped on backends without atomic create.
+/// Mirrors wal-g's reserveBackupName, so either tool sees the other's claims.
+/// Then place in-progress markers, see [`ensure_not_swept`]
 pub(super) async fn reserve_backup_name(storage: &DynStorage, name: &str) -> Result<()> {
     use crate::pg::{BACKUP_RESERVATIONS_FOLDER, BASEBACKUP_FOLDER};
     let key = format!("{BACKUP_RESERVATIONS_FOLDER}/{BASEBACKUP_FOLDER}/{name}.json");
@@ -226,21 +232,43 @@ pub(super) async fn reserve_backup_name(storage: &DynStorage, name: &str) -> Res
     let body: AsyncReader = Box::pin(std::io::Cursor::new(marker));
     // Lost response retried into 412 also lands here, refusing is the safe side
     match storage.put_if_absent(&key, body, Some(len)).await {
-        Ok(PutIfAbsentOutcome::Created) => {}
+        Ok(PutIfAbsentOutcome::Created) => {
+            // Writers predating reservations leave only sentinel or data behind
+            if storage.exists(&sentinel_key(name)).await? {
+                bail!("backup {name} already exists");
+            }
+            let data = format!("{BASEBACKUP_FOLDER}/{name}/");
+            let mut objects = storage.list(&data).await?;
+            if objects.try_next().await?.is_some() {
+                bail!("backup data for {name} already exists");
+            }
+        }
         Ok(PutIfAbsentOutcome::AlreadyExists) => {
             bail!("cannot reserve backup name {name} ({key} exists), no backup data uploaded")
         }
-        Err(StorageError::Unimplemented(_)) => return Ok(()),
+        Err(StorageError::Unimplemented(_)) => {}
         Err(e) => return Err(anyhow::Error::new(e).context(format!("reserve {key}"))),
     }
-    // Writers predating reservations leave only sentinel or data behind
-    if storage.exists(&sentinel_key(name)).await? {
-        bail!("backup {name} already exists");
+    for key in [metadata_key(name), wal_marker_key(name)] {
+        upload_json(storage, &key, &serde_json::json!({})).await?;
     }
-    let data = format!("{BASEBACKUP_FOLDER}/{name}/");
-    let mut objects = storage.list(&data).await?;
-    if objects.try_next().await?.is_some() {
-        bail!("backup data for {name} already exists");
+    Ok(())
+}
+
+/// Sorts with start segment, so WAL retention sweeps it with that segment.
+/// WAL listings skip it, name isn't a segment
+fn wal_marker_key(name: &str) -> String {
+    format!("{}/{name}.in_progress", crate::pg::WAL_FOLDER)
+}
+
+/// Retention only sees backups with sentinels, so it sweeps an in-flight
+/// backup's files & WAL when a newer backup is its target. Placeholder
+/// `metadata.json` goes with a sweep of backup files, WAL marker with WAL
+async fn ensure_not_swept(storage: &DynStorage, name: &str) -> Result<()> {
+    for key in [metadata_key(name), wal_marker_key(name)] {
+        if !storage.exists(&key).await.context("check backup files")? {
+            bail!("{key} deleted mid-backup, likely by retention; backup {name} incomplete");
+        }
     }
     Ok(())
 }
@@ -504,6 +532,7 @@ async fn wait_for_wal_archive(
         if seg != before {
             poll = Duration::from_secs(1);
         }
+        ensure_not_swept(storage, backup_name).await?;
         tracing::debug!(
             target: "backup_push",
             "waiting for WAL segment {}",
@@ -635,6 +664,7 @@ mod tests {
             .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["pid"], std::process::id());
+        ensure_not_swept(&storage, "base_A").await.unwrap();
         let err = reserve_backup_name(&storage, "base_A").await.unwrap_err();
         assert!(err.to_string().contains("cannot reserve"), "{err}");
 
@@ -652,7 +682,8 @@ mod tests {
 
         // no atomic create: skip, like wal-g
         let plain = fault_store(storage, |_, _| false);
-        reserve_backup_name(&plain, "base_C").await.unwrap();
+        reserve_backup_name(&plain, "base_E").await.unwrap();
+        ensure_not_swept(&plain, "base_E").await.unwrap();
 
         let blocked = fs_store(&dir.path().join("blocked"));
         put_bytes(&blocked, "backup_reservations", vec![]).await;
@@ -821,6 +852,7 @@ mod tests {
             .format();
             format!("{}/{seg}{ext}", crate::pg::WAL_FOLDER)
         };
+        reserve_backup_name(&storage, &name).await.unwrap();
         put_bytes(&storage, &wal(10, ".zst"), Vec::new()).await;
         put_bytes(&storage, &wal(11, ""), Vec::new()).await;
         // junk under segment prefix: trailing dot, glued suffix, short name
@@ -874,5 +906,52 @@ mod tests {
                 .unwrap_err();
             assert!(format!("{err:#}").contains("injected"), "{err:#}");
         }
+    }
+
+    /// Retention run by a newer backup sweeps in-flight one, which must not
+    /// then publish a sentinel
+    #[tokio::test]
+    async fn retention_sweep_fails_inflight_backup() {
+        use crate::pg::backup::delete::{self, DeleteModifier, DeleteOp};
+        use crate::pg::backup::format_backup_name;
+        use crate::pg::backup::test_fixtures::{
+            Op, fault_store, fs_store, lsn_for_seg, put_bytes, put_sentinel,
+        };
+        let slow = format_backup_name(1, lsn_for_seg(5), wal_segment_size());
+        let part = format!("{}/part_1.tar", tar_partitions_prefix(&slow));
+        let seg5 = format!("{}/{}", crate::pg::WAL_FOLDER, &slow["base_".len()..]);
+        let retain = DeleteOp::Retain {
+            count: 1,
+            modifier: DeleteModifier::Full,
+            after: None,
+        };
+        // WAL-only sweep leaves backup files alone
+        let archives = DeleteOp::Garbage {
+            scope: delete::GarbageScope::Archives,
+        };
+        for (op, swept) in [(retain, &part), (archives, &seg5)] {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = fs_store(dir.path());
+            reserve_backup_name(&storage, &slow).await.unwrap();
+            put_bytes(&storage, &part, Vec::new()).await;
+            put_bytes(&storage, &seg5, Vec::new()).await;
+            let fast = format_backup_name(1, lsn_for_seg(6), wal_segment_size());
+            put_sentinel(&storage, &fast, &Default::default()).await;
+            let plan = delete::handle(storage.clone(), op, true).await.unwrap();
+            assert!(plan.objects.contains(swept), "{:?}", plan.objects);
+
+            let err = ensure_not_swept(&storage, &slow).await.unwrap_err();
+            assert!(err.to_string().contains("likely by retention"), "{err}");
+            // pending WAL wait notices too instead of polling forever
+            let wait = wait_for_wal_archive(&storage, &slow, lsn_for_seg(5), lsn_for_seg(6));
+            let err = wait.await.unwrap_err();
+            assert!(err.to_string().contains("likely by retention"), "{err}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let storage = fs_store(dir.path());
+
+        let faulty = fault_store(storage, |op, _| op == Op::Exists);
+        let err = ensure_not_swept(&faulty, &slow).await.unwrap_err();
+        assert_eq!(err.to_string(), "check backup files");
     }
 }
