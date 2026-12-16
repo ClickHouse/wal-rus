@@ -59,6 +59,7 @@ default would still catch a missed block by its page LSN.
 | statsd (`WALG_STATSD_*`) | not implemented |
 | catchup-push / -fetch / -send / -receive / -list | not implemented |
 | `WALG_DIRECT_IO` | Linux only. O_DIRECT applies to full-file reads of `backup-push <PGDATA>`; delta increments read through page cache. wal-g also uses it for increments. `WALG_DIRECT_IO_BLOCK_COUNT` defaults to 1024 (4 MiB reads) vs wal-g 32, since 128 KiB reads with one in flight per file starve NVMe |
+| Page checksums (`--verify`, `WALG_VERIFY_PAGE_CHECKSUMS`) | walrus checks pages itself only for `backup-push <PGDATA>`. BASE_BACKUP source leaves this to server, which fails backup on a bad page. Skipped with a warning when `data_checksums` is off, since pages keep stale checksums after `pg_checksums --disable`. Delta increments check every page read up to last shipped block, where wal-g checks only shipped blocks |
 | Windows | non-goal |
 | Other databases (mongo, mysql, redis, …) | non-goal, Postgres only |
 
@@ -114,8 +115,6 @@ Partial support:
 - `WALG_DISABLE_PARTIAL_RESTORE`
 - `WALG_USE_REVERSE_UNPACK`
 - `WALG_SKIP_REDUNDANT_TARS`
-- `WALG_VERIFY_PAGE_CHECKSUMS`
-- `WALG_STORE_ALL_CORRUPT_BLOCKS`
 - `WALG_USE_RATING_COMPOSER`
 - `WALG_USE_COPY_COMPOSER`
 - `WALG_USE_DATABASE_COMPOSER`

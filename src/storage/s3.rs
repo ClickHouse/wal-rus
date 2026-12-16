@@ -4,8 +4,9 @@
 //!
 //! Env vars: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN,
 //! AWS_REGION (default us-east-1), endpoint from AWS_ENDPOINT_URL / AWS_ENDPOINT
-//! / WALG_S3_ENDPOINT, path-style on custom endpoints. Without static keys,
-//! credentials come from the EC2 metadata service (see [`super::creds`])
+//! / WALG_S3_ENDPOINT, path-style on custom endpoints unless AWS_S3_FORCE_PATH_STYLE
+//! says otherwise. Without static keys, credentials come from the EC2 metadata
+//! service (see [`super::creds`])
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -27,7 +28,8 @@ use url::Url;
 
 pub use super::creds::{CredentialSource, Credentials, ImdsProvider};
 use super::{
-    AsyncReader, CopySource, ObjectMeta, ObjectStream, Result, Storage, StorageError, UploadBody,
+    AsyncReader, CopySource, ObjectMeta, ObjectStream, PutIfAbsentOutcome, Result, Storage,
+    StorageError, UploadBody,
 };
 use crate::retry::{RetryPolicy, with_retry};
 use crate::time::Timestamp;
@@ -65,6 +67,8 @@ pub struct S3Config {
     pub region: String,
     pub creds: CredentialSource,
     pub endpoint: Option<String>,
+    /// Bucket in URL path rather than host
+    pub path_style: bool,
 }
 
 pub struct S3Storage {
@@ -87,7 +91,7 @@ impl S3Storage {
             .read_timeout(crate::storage::READ_TIMEOUT)
             .pool_idle_timeout(Duration::from_secs(30))
             .build()?;
-        let base = build_base_url(&cfg);
+        let base = build_base_url(&cfg)?;
         Ok(Self {
             cfg,
             client,
@@ -209,6 +213,26 @@ impl S3Storage {
             async move { self.put_single(key, body).await }
         })
         .await
+    }
+
+    async fn put_if_absent_once(&self, key: &str, body: Bytes) -> Result<PutIfAbsentOutcome> {
+        let resp = self
+            .signed_request(
+                Method::PUT,
+                &self.full_key(key),
+                &[],
+                body,
+                &[("if-none-match", "*")],
+            )
+            .await?;
+        if matches!(
+            resp.status(),
+            reqwest::StatusCode::PRECONDITION_FAILED | reqwest::StatusCode::CONFLICT
+        ) {
+            return Ok(PutIfAbsentOutcome::AlreadyExists);
+        }
+        check_status(resp).await?;
+        Ok(PutIfAbsentOutcome::Created)
     }
 
     /// PUT one already-buffered part, retrying transients in place (the buffer
@@ -390,6 +414,27 @@ impl Storage for S3Storage {
         }
     }
 
+    async fn put_if_absent(
+        &self,
+        key: &str,
+        body: AsyncReader,
+        size_hint: Option<u64>,
+    ) -> Result<PutIfAbsentOutcome> {
+        // Multipart create-if-absent is not atomic, so require a single PUT
+        let UploadBody::Buffered(body) =
+            UploadBody::read(body, size_hint, MULTIPART_THRESHOLD).await?
+        else {
+            return Err(StorageError::Config(format!(
+                "put_if_absent body exceeds single-PUT limit {MULTIPART_THRESHOLD} B"
+            )));
+        };
+        with_retry(&self.retry_policy, StorageError::is_transient, || {
+            let body = body.clone();
+            async move { self.put_if_absent_once(key, body).await }
+        })
+        .await
+    }
+
     async fn get(&self, key: &str) -> Result<AsyncReader> {
         let resp = with_retry(&self.retry_policy, StorageError::is_transient, || async {
             let resp = self
@@ -551,12 +596,19 @@ fn copy_object_result(body: &str) -> Result<()> {
     }
 }
 
-fn build_base_url(cfg: &S3Config) -> String {
-    if let Some(ep) = &cfg.endpoint {
-        format!("{}/{}", ep.trim_end_matches('/'), cfg.bucket)
-    } else {
-        format!("https://{}.s3.{}.amazonaws.com", cfg.bucket, cfg.region)
+fn build_base_url(cfg: &S3Config) -> Result<String> {
+    let ep = match &cfg.endpoint {
+        Some(ep) => ep.trim_end_matches('/').to_string(),
+        None => format!("https://s3.{}.amazonaws.com", cfg.region),
+    };
+    if cfg.path_style {
+        return Ok(format!("{ep}/{}", cfg.bucket));
     }
+    let bad = |e: String| StorageError::Config(format!("bad endpoint {ep}: {e}"));
+    let mut url = Url::parse(&ep).map_err(|e| bad(e.to_string()))?;
+    let host = format!("{}.{}", cfg.bucket, url.host_str().unwrap_or_default());
+    url.set_host(Some(&host)).map_err(|e| bad(e.to_string()))?;
+    Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
@@ -820,6 +872,7 @@ mod tests {
             region: TEST_REGION.into(),
             creds: CredentialSource::Static(test_creds()),
             endpoint: None,
+            path_style: false,
         }
     }
 
@@ -827,6 +880,7 @@ mod tests {
     fn mock_client(base: String, attempts: u32, delay_ms: u64) -> S3Storage {
         let cfg = S3Config {
             endpoint: Some(base),
+            path_style: true,
             ..test_cfg()
         };
         let delay = Duration::from_millis(delay_ms);
@@ -837,6 +891,42 @@ mod tests {
             jitter: false,
         };
         S3Storage::with_retry_policy(cfg, policy).unwrap()
+    }
+
+    #[tokio::test]
+    async fn s3_put_if_absent_retries_then_maps_412() {
+        use crate::storage::test_http::{Req, Resp, reader, serve};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        // 503, then created, then 412 for the existing key
+        let puts = Arc::new(AtomicU32::new(0));
+        let p = puts.clone();
+        let base = serve(move |req: &Req| {
+            assert_eq!(
+                req.headers.get("if-none-match").map(String::as_str),
+                Some("*")
+            );
+            match p.fetch_add(1, Ordering::SeqCst) {
+                0 => Resp::new(503),
+                1 => Resp::new(200),
+                _ => Resp::new(412),
+            }
+        })
+        .await;
+        let s = mock_client(base, 3, 1);
+        for want in [
+            PutIfAbsentOutcome::Created,
+            PutIfAbsentOutcome::AlreadyExists,
+        ] {
+            let got = s.put_if_absent("x", reader(b"hello"), Some(5)).await;
+            assert_eq!(got.unwrap(), want);
+        }
+        assert_eq!(puts.load(Ordering::SeqCst), 3);
+
+        let big = Some(MULTIPART_THRESHOLD + 1);
+        let e = s.put_if_absent("x", reader(b""), big).await.unwrap_err();
+        assert!(matches!(e, StorageError::Config(_)), "{e}");
     }
 
     #[test]
@@ -873,6 +963,7 @@ mod tests {
     fn build_url_bakes_path_and_query() {
         let mut cfg = test_cfg();
         cfg.endpoint = Some("http://127.0.0.1:9000".into());
+        cfg.path_style = true;
         let s = S3Storage::new(cfg).unwrap();
         let u = s
             .build_url(
@@ -1460,12 +1551,25 @@ mod tests {
     }
 
     #[test]
-    fn custom_endpoint_base_url_is_path_style() {
+    fn base_url_addressing_styles() {
+        let base = |endpoint: Option<&str>, path_style| {
+            let cfg = S3Config {
+                endpoint: endpoint.map(Into::into),
+                path_style,
+                ..test_cfg()
+            };
+            build_base_url(&cfg).unwrap()
+        };
+        let aws = format!("s3.{TEST_REGION}.amazonaws.com");
+        assert_eq!(base(None, false), format!("https://bkt.{aws}"));
+        assert_eq!(base(None, true), format!("https://{aws}/bkt"));
+        assert_eq!(base(Some("http://ceph:81/"), true), "http://ceph:81/bkt");
+        assert_eq!(base(Some("http://oss:81/"), false), "http://bkt.oss:81");
         let cfg = S3Config {
-            endpoint: Some("http://ceph:7480/".into()),
+            endpoint: Some("oss:81".into()),
             ..test_cfg()
         };
-        assert_eq!(build_base_url(&cfg), "http://ceph:7480/bkt");
+        assert!(matches!(build_base_url(&cfg), Err(StorageError::Config(_))));
     }
 
     #[test]

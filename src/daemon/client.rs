@@ -14,6 +14,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::UnixStream;
 
 use super::protocol::{MessageType, write_message};
+use crate::pg::wal::fetch::ArchiveNotFound;
 
 #[derive(clap::Subcommand, Debug)]
 pub enum DaemonOp {
@@ -33,6 +34,10 @@ pub async fn run(
     })
     .await?;
 
+    let fetch_name = match &op {
+        DaemonOp::WalFetch { name, .. } => Some(name.clone()),
+        _ => None,
+    };
     let exchange = async {
         match op {
             DaemonOp::Check => {
@@ -56,10 +61,10 @@ pub async fn run(
     };
 
     let resp = with_timeout(op_timeout, "daemon operation", exchange).await?;
-    match resp {
-        MessageType::Ok => Ok(()),
-        MessageType::ArchiveNonExistence => bail!("archive not found"),
-        other => bail!("daemon returned {other:?}"),
+    match (resp, fetch_name) {
+        (MessageType::Ok, _) => Ok(()),
+        (MessageType::ArchiveNonExistence, Some(name)) => Err(ArchiveNotFound(name).into()),
+        (other, _) => bail!("daemon returned {other:?}"),
     }
 }
 

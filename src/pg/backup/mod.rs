@@ -26,6 +26,8 @@ pub mod fs_push;
 pub mod increment;
 pub mod list;
 #[cfg(feature = "backup")]
+pub mod page_verify;
+#[cfg(feature = "backup")]
 pub mod push;
 #[cfg(feature = "backup")]
 mod push_common;
@@ -349,6 +351,21 @@ pub struct FileDescription {
     pub mtime: Timestamp,
     #[serde(rename = "UpdatesCount", default)]
     pub updates_count: u64,
+    #[serde(
+        rename = "CorruptBlocks",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub corrupt_blocks: Option<CorruptBlocksInfo>,
+}
+
+/// wal-g `CorruptBlocksInfo` in files_metadata.json
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CorruptBlocksInfo {
+    #[serde(rename = "CorruptBlocksCount")]
+    pub count: usize,
+    #[serde(rename = "SomeCorruptBlocks", default)]
+    pub some: Vec<u32>,
 }
 
 /// Sentinel: subset of wal-g BackupSentinelDto. Skips delta-backup fields we do not produce

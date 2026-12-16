@@ -32,6 +32,7 @@ use crate::pg::backup::delta;
 #[cfg(target_os = "linux")]
 use crate::pg::backup::direct_read::DirectReader;
 use crate::pg::backup::increment::Format as IncrementFormat;
+use crate::pg::backup::page_verify::{PageChecker, VerifyOpts, VerifyingReader};
 use crate::pg::backup::push_common::{self, Finalize, PushArgs};
 use crate::pg::backup::tar_streamer::{
     DeltaClass, DeltaContext, IncrementBodyReader, PG_PAGE_HEADER_SIZE, PartWriter, ZERO_PAGE,
@@ -39,7 +40,8 @@ use crate::pg::backup::tar_streamer::{
 };
 use crate::pg::backup::tarball::{Entry, Kind, Writer, poll_read_via_fill_buf};
 use crate::pg::backup::{
-    FileDescription, TablespaceSpec, format_backup_name, format_pg_lsn, parse_pg_lsn, tar_part_key,
+    CorruptBlocksInfo, FileDescription, TablespaceSpec, format_backup_name, format_pg_lsn,
+    parse_pg_lsn, tar_part_key,
 };
 use crate::pg::replication::PgConfig;
 use crate::pg::replication::base_backup::ChannelReader;
@@ -290,11 +292,25 @@ pub async fn handle(
     // claim `_D_` when sentinel reports FULL
     let backup_name =
         push_common::resolve_backup_name(&base_name, parent.as_ref(), delta_context.is_some());
+    push_common::reserve_backup_name(&storage, &backup_name).await?;
 
     let tar_size = if args.tar_size_threshold == 0 {
         crate::pg::backup::tar_streamer::DEFAULT_TAR_SIZE_THRESHOLD
     } else {
         args.tar_size_threshold
+    };
+
+    let verify = match args.verify_page_checksums {
+        Some(opts) if show_setting(&mut conn, "data_checksums").await?.trim() == "on" => Some(opts),
+        Some(_) => {
+            // stale pd_checksum survives pg_checksums --disable
+            tracing::warn!(
+                target: "backup_push",
+                "data_checksums is off, skipping page checksum verification"
+            );
+            None
+        }
+        None => None,
     };
 
     let n_workers = settings.upload_disk_concurrency.max(1);
@@ -337,6 +353,7 @@ pub async fn handle(
                 storage,
                 backup_name,
                 delta_context,
+                verify,
             )
             .await
         });
@@ -415,6 +432,7 @@ pub async fn handle(
                 is_skipped: false,
                 mtime: now,
                 updates_count: 0,
+                corrupt_blocks: None,
             },
         );
         tar_file_sets
@@ -468,6 +486,7 @@ async fn pack_worker(
     storage: DynStorage,
     backup_name: String,
     delta_context: Option<DeltaContext>,
+    verify: Option<VerifyOpts>,
 ) -> Result<WorkerResult> {
     let mut res = WorkerResult::default();
     loop {
@@ -501,6 +520,7 @@ async fn pack_worker(
                 e,
                 &delta_context,
                 settings.direct_io_block,
+                verify,
                 &mut res,
             )
             .await?;
@@ -534,6 +554,7 @@ async fn append_entry(
     e: &WalkEntry,
     delta_context: &Option<DeltaContext>,
     direct_io_block: Option<usize>,
+    verify: Option<VerifyOpts>,
     res: &mut WorkerResult,
 ) -> Result<bool> {
     if matches!(e.kind, EntryKind::Dir) {
@@ -554,6 +575,7 @@ async fn append_entry(
                     is_skipped: true,
                     mtime: mtime_dt(e.mtime),
                     updates_count: 0,
+                    corrupt_blocks: None,
                 },
             );
             Ok(false)
@@ -628,6 +650,7 @@ async fn append_entry(
                                 is_skipped: true,
                                 mtime: mtime_dt(e.mtime),
                                 updates_count: 0,
+                                corrupt_blocks: None,
                             },
                         );
                         return Ok(false);
@@ -637,8 +660,11 @@ async fn append_entry(
                 blocks = kept;
             }
 
-            let mut file =
-                BufReader::with_capacity(FILE_READ_BUF, tokio::fs::File::from_std(std_file));
+            // increment input reads every page up to last target, so all get checked
+            let mut file = VerifyingReader::new(
+                BufReader::with_capacity(FILE_READ_BUF, tokio::fs::File::from_std(std_file)),
+                verify.and_then(|opts| PageChecker::for_file(&e.tar_path, e.size, opts)),
+            );
             let h = header(e, Kind::Regular, total_size);
             let body = IncrementBodyReader::new(header_bytes, &mut file, blocks, e.size);
             builder
@@ -652,6 +678,7 @@ async fn append_entry(
                     is_skipped: false,
                     mtime: mtime_dt(e.mtime),
                     updates_count: 0,
+                    corrupt_blocks: finish_verify(file.checker, e).await?,
                 },
             );
             Ok(true)
@@ -660,10 +687,13 @@ async fn append_entry(
             let Some(file) = open_walked(&e.abs, direct_io_block).await? else {
                 return Ok(false);
             };
-            let body = FixedSizeReader::new(file, e.size);
+            let mut body = VerifyingReader::new(
+                FixedSizeReader::new(file, e.size),
+                verify.and_then(|opts| PageChecker::for_file(&e.tar_path, e.size, opts)),
+            );
             let h = header(e, Kind::Regular, e.size);
             builder
-                .append(&h, body)
+                .append(&h, &mut body)
                 .await
                 .with_context(|| format!("append {}", e.tar_path))?;
             res.files.insert(
@@ -673,10 +703,21 @@ async fn append_entry(
                     is_skipped: false,
                     mtime: mtime_dt(e.mtime),
                     updates_count: 0,
+                    corrupt_blocks: finish_verify(body.checker, e).await?,
                 },
             );
             Ok(true)
         }
+    }
+}
+
+async fn finish_verify(
+    checker: Option<PageChecker>,
+    e: &WalkEntry,
+) -> Result<Option<CorruptBlocksInfo>> {
+    match checker {
+        Some(c) => c.finish(&e.abs, &e.tar_path).await,
+        None => Ok(None),
     }
 }
 
@@ -1370,6 +1411,7 @@ mod tests {
             storage.clone(),
             name.to_string(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1453,6 +1495,7 @@ mod tests {
             settings,
             storage,
             "base_drop".to_string(),
+            None,
             None,
         )
         .await
@@ -1571,6 +1614,7 @@ mod tests {
             storage.clone(),
             name.to_string(),
             Some(ctx),
+            None,
         )
         .await
         .unwrap();
@@ -1611,14 +1655,27 @@ mod tests {
 
     use crate::pg::backup::test_fixtures::{Op, fault_store, fs_store, put_sentinel, trace_all};
     use crate::pg::backup::test_pg::{Reply, row, serve};
-    use crate::pg::backup::{BackupSentinelDto, BackupSentinelDtoV2, fetch_sentinel};
+    use crate::pg::backup::{
+        BackupSentinelDto, BackupSentinelDtoV2, FilesMetadataDto, fetch_sentinel,
+        files_metadata_key,
+    };
 
     const START_LSN: u64 = 0x0300_0028;
 
     /// Serve backup SQL over a local socket. Use `stop` to answer `pg_backup_stop`.
     async fn fake_pg(version: &'static str, stop: fn() -> Reply) -> PgConfig {
+        fake_pg_checksums(version, stop, "on").await
+    }
+
+    async fn fake_pg_checksums(
+        version: &'static str,
+        stop: fn() -> Reply,
+        data_checksums: &'static str,
+    ) -> PgConfig {
         serve(version, move |q| {
-            if q.contains("pg_control_system") {
+            if q == "SHOW data_checksums" {
+                row(&[data_checksums])
+            } else if q.contains("pg_control_system") {
                 row(&["7"])
             } else if q.contains("pg_control_checkpoint") {
                 row(&["1"])
@@ -1707,6 +1764,51 @@ mod tests {
             !names.iter().any(|n| n.contains("ln") || n == "sock"),
             "{names:?}"
         );
+    }
+
+    /// Block 1 of base/1/1234 and block 0 of segment .1 carry bad checksums
+    async fn push_verified(data_checksums: &'static str) -> FilesMetadataDto {
+        use crate::pg::backup::page_verify::valid_page;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pgdata");
+        write_file(&root, "PG_VERSION", b"17");
+        let mut rel = valid_page(0, 1);
+        let mut bad = valid_page(1, 2);
+        bad[100] ^= 1;
+        rel.extend(bad);
+        write_file(&root, "base/1/1234", &rel);
+        write_file(&root, "base/1/1234.1", &valid_page(0, 3));
+        write_file(&root, "base/1/1234_fsm", &valid_page(9, 4));
+
+        let store = fs_store(&dir.path().join("store"));
+        let cfg = fake_pg_checksums("17.2", stop_with_spcmap, data_checksums).await;
+        let args = PushArgs {
+            full: true,
+            verify_page_checksums: Some(VerifyOpts {
+                retry: true,
+                store_all: false,
+            }),
+            ..push_args(&root)
+        };
+        handle(&sql_settings(), store.clone(), args, cfg)
+            .await
+            .unwrap();
+        let name = format_backup_name(1, START_LSN, crate::pg::wal::segment::wal_segment_size());
+        crate::pg::backup::load_json(&store, &files_metadata_key(&name), 1 << 20)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn handle_verify_records_corrupt_blocks() {
+        let meta = push_verified("on").await;
+        let corrupt = |p: &str| meta.files[p].corrupt_blocks.clone().map(|c| c.some);
+        assert_eq!(corrupt("base/1/1234"), Some(vec![1]));
+        assert_eq!(corrupt("base/1/1234.1"), Some(vec![0]));
+        assert_eq!(corrupt("base/1/1234_fsm"), None);
+
+        let meta = push_verified("off").await;
+        assert!(meta.files.values().all(|f| f.corrupt_blocks.is_none()));
     }
 
     #[tokio::test]
@@ -1903,9 +2005,16 @@ mod tests {
             kind: EntryKind::Dir,
             ..file_entry("base", 0)
         };
-        let err = append_entry(&mut b, &dir, &None, None, &mut WorkerResult::default())
-            .await
-            .unwrap_err();
+        let err = append_entry(
+            &mut b,
+            &dir,
+            &None,
+            None,
+            None,
+            &mut WorkerResult::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("append dir base"), "{err:#}");
     }
 
@@ -1916,7 +2025,7 @@ mod tests {
         let (mut b, _rx) = open_part_writer();
         let e = bogus_entry("base/16384/16400", dir.path().join("gone"));
         let mut res = WorkerResult::default();
-        let wrote = append_entry(&mut b, &e, &rel_ctx(Some(1)), None, &mut res)
+        let wrote = append_entry(&mut b, &e, &rel_ctx(Some(1)), None, None, &mut res)
             .await
             .unwrap();
         assert!(!wrote && res.files.is_empty());
@@ -1933,6 +2042,7 @@ mod tests {
             &mut b,
             &e,
             &rel_ctx(Some(1)),
+            None,
             None,
             &mut WorkerResult::default(),
         )
@@ -1953,6 +2063,7 @@ mod tests {
             &e,
             &rel_ctx(Some(1)),
             None,
+            None,
             &mut WorkerResult::default(),
         )
         .await
@@ -1964,6 +2075,7 @@ mod tests {
             &mut b,
             &e,
             &rel_ctx(None),
+            None,
             None,
             &mut WorkerResult::default(),
         )
@@ -1988,6 +2100,7 @@ mod tests {
             fs_store(&dir.path().join("store")),
             "base_x".into(),
             None,
+            None,
         )
         .await
         .err()
@@ -2008,6 +2121,7 @@ mod tests {
             sql_settings(),
             store,
             "base_x".into(),
+            None,
             None,
         )
         .await;

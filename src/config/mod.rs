@@ -330,6 +330,9 @@ fn storage_from_uri(vars: &Vars, uri: &str, src: &StorageSettings) -> Result<Sto
             return Err(backend_not_built(uri, "gcs"));
         }
     }
+    if let Some((scheme, _)) = uri.split_once("://") {
+        bail!("unsupported storage scheme {scheme}:// in {uri}, expected file, s3 or gs");
+    }
     // bare path falls back to fs
     Ok(StorageSettings::Fs {
         path: uri.to_string(),
@@ -363,7 +366,8 @@ fn split_bucket_prefix(rest: &str) -> (String, String) {
 /// fall back to env honoring every wal-g alias so detection & destination
 /// resolution read the same names: AWS_REGION/WALG_S3_REGION,
 /// AWS_ACCESS_KEY_ID/AWS_ACCESS_KEY, AWS_SECRET_ACCESS_KEY/AWS_SECRET_KEY,
-/// AWS_SESSION_TOKEN, AWS_ENDPOINT_URL/WALG_S3_ENDPOINT
+/// AWS_SESSION_TOKEN, AWS_ENDPOINT_URL/WALG_S3_ENDPOINT, AWS_S3_FORCE_PATH_STYLE.
+/// Path-style defaults on for custom endpoints, which rarely have wildcard DNS
 #[cfg(feature = "s3")]
 fn s3_config(
     vars: &Vars,
@@ -382,12 +386,17 @@ fn s3_config(
         .or_else(|| vars.get("AWS_ENDPOINT_URL"))
         .or_else(|| vars.get("AWS_ENDPOINT"))
         .or_else(|| vars.get("WALG_S3_ENDPOINT"));
+    let path_style = match src {
+        Some(c) => c.path_style,
+        None => vars.bool("AWS_S3_FORCE_PATH_STYLE", endpoint.is_some())?,
+    };
     Ok(s3::S3Config {
         bucket,
         prefix,
         region,
         creds,
         endpoint,
+        path_style,
     })
 }
 
@@ -453,6 +462,16 @@ impl DeltaSettings {
 }
 
 fn detect_storage(vars: &Vars) -> Result<StorageSettings> {
+    let set: Vec<&str> = ["WALG_FILE_PREFIX", "WALG_S3_PREFIX", "WALG_GS_PREFIX"]
+        .into_iter()
+        .filter(|k| vars.get(k).is_some())
+        .collect();
+    if set.len() > 1 {
+        bail!(
+            "multiple storage backends configured ({}), set one",
+            set.join(", ")
+        );
+    }
     if let Some(prefix) = vars.get("WALG_FILE_PREFIX") {
         return Ok(StorageSettings::Fs { path: prefix });
     }
@@ -634,6 +653,7 @@ mod tests {
             ("AWS_SESSION_TOKEN", None),
             ("AWS_ENDPOINT_URL", None),
             ("WALG_S3_ENDPOINT", Some("http://seaweedfs:8333")),
+            ("AWS_S3_FORCE_PATH_STYLE", Some("false")),
         ];
         let _g = EnvGuard::new(&vars);
         let src = StorageSettings::Fs { path: "/x".into() };
@@ -645,6 +665,7 @@ mod tests {
         assert_eq!(static_creds(&c).access_key, "AKIA_ALIAS");
         assert_eq!(static_creds(&c).secret_key, "secret_alias");
         assert_eq!(c.endpoint.as_deref(), Some("http://seaweedfs:8333"));
+        assert!(!c.path_style);
     }
 
     #[test]
@@ -716,6 +737,11 @@ mod tests {
         // bare path with no scheme falls back to fs verbatim
         let s = storage_from_uri(&Vars::default(), "/var/backups", &src).unwrap();
         assert!(matches!(s, StorageSettings::Fs { path } if path == "/var/backups"));
+        let e = storage_from_uri(&Vars::default(), "az://c/p", &src).unwrap_err();
+        assert!(
+            e.to_string().contains("unsupported storage scheme az://"),
+            "{e}"
+        );
     }
 
     #[cfg(feature = "gcs")]
@@ -789,6 +815,7 @@ mod tests {
                 expires_at: None,
             }),
             endpoint: Some("http://ceph:7480".into()),
+            path_style: true,
         });
         let s = storage_from_uri(&Vars::default(), "s3://dstb/dst", &src).unwrap();
         let StorageSettings::S3(c) = s else { panic!() };
@@ -885,6 +912,19 @@ mod tests {
             assert_eq!(c.credentials_path.as_deref(), Some("/creds/sa.json"));
             assert!(c.disable_http2_client);
         }
+        // two backends -> error, not first match
+        {
+            let _g = EnvGuard::new(&[
+                ("WALG_FILE_PREFIX", Some("/srv/wal")),
+                ("WALG_S3_PREFIX", None),
+                ("WALG_GS_PREFIX", Some("gs://gbkt/walg/")),
+            ]);
+            let e = detect_storage(&Vars::default()).unwrap_err();
+            assert!(
+                e.to_string().contains("WALG_FILE_PREFIX, WALG_GS_PREFIX"),
+                "{e}"
+            );
+        }
         // nothing configured -> error
         {
             let _g = EnvGuard::new(&[
@@ -923,6 +963,7 @@ mod tests {
                     expires_at: None,
                 }),
                 endpoint: None,
+                path_style: false,
             }),
             RetryPolicy::default(),
         )

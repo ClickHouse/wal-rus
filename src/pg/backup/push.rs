@@ -38,8 +38,8 @@ use crate::time::Timestamp;
 
 pub use super::push_common::PushArgs;
 use super::push_common::{
-    Finalize, build_delta_map_from_summaries, finalize_backup, resolve_backup_name,
-    wrap_counted_reader, wrap_with_counter,
+    Finalize, build_delta_map_from_summaries, finalize_backup, reserve_backup_name,
+    resolve_backup_name, wrap_counted_reader, wrap_with_counter,
 };
 
 /// Entry name (post-remap) that should be teed into a standalone tar so
@@ -296,11 +296,10 @@ pub async fn handle(
                     }
                 }
 
-                backup_name = Some(resolve_backup_name(
-                    &base_name,
-                    parent.as_ref(),
-                    delta_context.is_some(),
-                ));
+                let name =
+                    resolve_backup_name(&base_name, parent.as_ref(), delta_context.is_some());
+                reserve_backup_name(&storage, &name).await?;
+                backup_name = Some(name);
             }
             BackupEvent::Archive { meta, body } => {
                 let name = backup_name.as_ref().expect("pump sends Start first");
@@ -389,6 +388,7 @@ pub async fn handle(
                             is_skipped: meta.is_skipped,
                             mtime: meta.mtime,
                             updates_count: 0,
+                            corrupt_blocks: None,
                         },
                     );
                 }
@@ -598,8 +598,9 @@ mod tests {
         let store = fs_store(dir.path());
         let s = settings(1);
         push(&s, &store, args(), 3).await.unwrap();
-        // parent at same LSN: span empty
-        push(&s, &store, args(), 3).await.unwrap();
+        // parent at same LSN: span empty, falls back to full of a taken name
+        let err = push(&s, &store, args(), 3).await.unwrap_err();
+        assert!(format!("{err:#}").contains("cannot reserve"), "{err:#}");
         // no archived WAL for [seg 3, seg 4)
         push(&s, &store, args(), 4).await.unwrap();
         assert!(
