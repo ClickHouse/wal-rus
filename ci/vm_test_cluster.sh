@@ -14,6 +14,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 pg_initdb
 pg_replication_on
 pg_hba_replication
+# Tests compare restored files bytewise, hint bits alone never reach WAL
+# without this or checksums (initdb default since PG18)
+echo "wal_log_hints = on" >>"$PGDATA/postgresql.conf"
 pg_start
 
 # Already exported by lib.sh; restated since vm_live.rs reads them directly

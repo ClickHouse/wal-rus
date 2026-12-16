@@ -19,6 +19,8 @@ env:
   # https://github.com/wal-g/wal-g/releases
   WALG_VERSION: v3.0.10
   WALG_ASSET: wal-g-pg-24.04-amd64
+  FAKE_GCS_VERSION: 1.56.1
+  FAKE_GCS_SHA256: 0f2f9f6884417acd5cc27126a9aa237ccc627372a4aa5008b399641de6db9469
 
 jobs:
   # Build once so coverage-merge can read every shell test profile against
@@ -172,9 +174,14 @@ jobs:
           set -eux
           docker run -d --name seaweedfs -p 8333:8333 \
             -e AWS_ACCESS_KEY_ID=walrus -e AWS_SECRET_ACCESS_KEY=walrussecret \
-            chrislusf/seaweedfs server -s3 -ip.bind=0.0.0.0
-          docker run -d --name fakegcs -p 4443:4443 \
-            fsouza/fake-gcs-server -scheme http -port 4443 -public-host 127.0.0.1:4443
+            ghcr.io/chrislusf/seaweedfs server -s3 -ip.bind=0.0.0.0
+          # Image is only on Docker Hub, which rate limits shared runner IPs
+          url="https://github.com/fsouza/fake-gcs-server/releases/download/v${FAKE_GCS_VERSION}/fake-gcs-server_${FAKE_GCS_VERSION}_Linux_amd64.tar.gz"
+          curl -fsSL -o /tmp/fake-gcs.tar.gz "$url"
+          echo "$FAKE_GCS_SHA256  /tmp/fake-gcs.tar.gz" | sha256sum -c
+          tar -C /tmp -xzf /tmp/fake-gcs.tar.gz fake-gcs-server
+          nohup /tmp/fake-gcs-server -backend memory -scheme http -port 4443 \
+            -public-host 127.0.0.1:4443 >/tmp/fake-gcs.log 2>&1 &
           for _ in $(seq 1 60); do
             curl -fsS http://127.0.0.1:8333/status >/dev/null 2>&1 && break; sleep 1
           done

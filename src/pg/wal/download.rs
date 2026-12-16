@@ -141,6 +141,24 @@ fn candidate_keys(
         })
 }
 
+/// Archived key & codec for `name`, preferred codec first. Probes run at once
+/// so a miss, wal-push's usual case, costs one round trip
+pub(super) async fn find_archived(
+    storage: &dyn crate::storage::Storage,
+    name: &str,
+    preferred: compression::Method,
+) -> Result<Option<(String, compression::Method)>> {
+    let probes = candidate_keys(name, preferred).map(|(key, method)| async move {
+        let hit = storage
+            .exists(&key)
+            .await
+            .with_context(|| format!("head {key}"))?;
+        anyhow::Ok(hit.then_some((key, method)))
+    });
+    let hits = futures::future::try_join_all(probes).await?;
+    Ok(hits.into_iter().flatten().next())
+}
+
 /// Read one archived WAL object whole, over the same throttle, decrypt and
 /// decompress chain [`handle`](super::fetch::handle) uses, without staging it on disk
 pub async fn read_segment(
