@@ -4,11 +4,17 @@ fn main() -> ExitCode {
     walrus::log::init();
 
     let cli = walrus::cli::parse();
+    let fetches_wal = cli.fetches_wal();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!("{err:#}");
-            ExitCode::FAILURE
+            // wal-g's EX_IOERR, tells callers a segment is missing rather than unreadable
+            if fetches_wal && err.is::<walrus::pg::wal::fetch::ArchiveNotFound>() {
+                ExitCode::from(74)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

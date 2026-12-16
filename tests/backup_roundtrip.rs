@@ -717,6 +717,7 @@ async fn fetch_applies_delta_chain_wi1() {
             is_skipped: false,
             mtime: Timestamp::now(),
             updates_count: 0,
+            corrupt_blocks: None,
         },
     );
     put_bytes(
@@ -833,6 +834,7 @@ async fn fetch_applies_delta_chain_walg_leading_slash() {
             is_skipped: false,
             mtime: Timestamp::now(),
             updates_count: 0,
+            corrupt_blocks: None,
         },
     );
     put_bytes(
@@ -935,6 +937,7 @@ async fn fetch_walks_three_step_chain() {
             is_skipped: false,
             mtime: Timestamp::now(),
             updates_count: 0,
+            corrupt_blocks: None,
         },
     );
     put_bytes(
@@ -985,6 +988,7 @@ async fn fetch_walks_three_step_chain() {
             is_skipped: false,
             mtime: Timestamp::now(),
             updates_count: 0,
+            corrupt_blocks: None,
         },
     );
     put_bytes(

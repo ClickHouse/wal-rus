@@ -27,8 +27,8 @@ use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
 
 use super::{
-    AsyncReader, CopySource, ObjectMeta, ObjectStream, Result, Storage, StorageError, UploadBody,
-    is_transient_status,
+    AsyncReader, CopySource, ObjectMeta, ObjectStream, PutIfAbsentOutcome, Result, Storage,
+    StorageError, UploadBody, is_transient_status,
 };
 use crate::retry::{RetryPolicy, with_retry};
 use crate::time::Timestamp;
@@ -231,9 +231,9 @@ impl GcsStorage {
         Ok(self.client.request(method, url).bearer_auth(token))
     }
 
-    fn upload_url(&self, key: &str) -> String {
+    fn upload_url(&self, key: &str, precondition: &str) -> String {
         format!(
-            "{}/upload/storage/v1/b/{}/o?uploadType=media&name={}",
+            "{}/upload/storage/v1/b/{}/o?uploadType=media{precondition}&name={}",
             self.host,
             self.cfg.bucket,
             utf8_percent_encode(&self.full_key(key), NON_ALPHANUMERIC),
@@ -388,8 +388,27 @@ impl Storage for GcsStorage {
 
     async fn put(&self, key: &str, body: AsyncReader, size_hint: Option<u64>) -> Result<()> {
         let body = UploadBody::read(body, size_hint, BUFFERED_UPLOAD_LIMIT).await?;
-        let resp = self.upload(&self.upload_url(key), body).await?;
+        let resp = self.upload(&self.upload_url(key, ""), body).await?;
         check_status(resp, "gcs put").await.map(drop)
+    }
+
+    async fn put_if_absent(
+        &self,
+        key: &str,
+        body: AsyncReader,
+        size_hint: Option<u64>,
+    ) -> Result<PutIfAbsentOutcome> {
+        // 412 also covers a retry after an earlier attempt wrote but lost its response
+        let body = UploadBody::read(body, size_hint, BUFFERED_UPLOAD_LIMIT).await?;
+        let url = self.upload_url(key, "&ifGenerationMatch=0");
+        let resp = self.upload(&url, body).await?;
+        match resp.status() {
+            st if st.is_success() => Ok(PutIfAbsentOutcome::Created),
+            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => {
+                Ok(PutIfAbsentOutcome::AlreadyExists)
+            }
+            _ => Err(http_error(resp, "gcs put_if_absent").await),
+        }
     }
 
     async fn get(&self, key: &str) -> Result<AsyncReader> {
@@ -854,18 +873,33 @@ mod tests {
         use crate::storage::test_http::{Req, Resp, reader, serve};
         use std::sync::atomic::{AtomicU32, Ordering};
 
-        // Fail the upload once with 503
+        // Fail each upload once with 503, then return 412 for conditional retries
         let puts = Arc::new(AtomicU32::new(0));
-        let p = puts.clone();
-        let base = serve(move |_: &Req| match p.fetch_add(1, Ordering::SeqCst) {
-            0 => Resp::new(503),
-            _ => Resp::new(200).body(b"{}".to_vec()),
+        let conditional = Arc::new(AtomicU32::new(0));
+        let (p, c) = (puts.clone(), conditional.clone());
+        let base = serve(move |req: &Req| {
+            if req.query("ifGenerationMatch") == Some("0") {
+                match c.fetch_add(1, Ordering::SeqCst) {
+                    0 => Resp::new(503),
+                    _ => Resp::new(412),
+                }
+            } else {
+                match p.fetch_add(1, Ordering::SeqCst) {
+                    0 => Resp::new(503),
+                    _ => Resp::new(200).body(b"{}".to_vec()),
+                }
+            }
         })
         .await;
 
         let s = emulator(base);
         s.put("a", reader(b"hello"), None).await.unwrap();
         assert_eq!(puts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            s.put_if_absent("b", reader(b"hello"), None).await.unwrap(),
+            PutIfAbsentOutcome::AlreadyExists
+        );
+        assert_eq!(conditional.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

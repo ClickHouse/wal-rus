@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use futures::TryStreamExt;
 use tokio::io::{AsyncRead, ReadBuf};
@@ -14,11 +14,12 @@ use tokio::io::{AsyncRead, ReadBuf};
 use crate::compression::{self, AsyncReader};
 use crate::config::Settings;
 use crate::pg::wal::segment::{SEGMENT_NAME_LEN, SegmentName, wal_segment_size};
-use crate::storage::DynStorage;
+use crate::storage::{DynStorage, PutIfAbsentOutcome, StorageError};
 use crate::time::Timestamp;
 
 use super::delta::{self, PrevBackupInfo};
 use super::increment::Format as IncrementFormat;
+use super::page_verify::VerifyOpts;
 use super::tar_streamer::DeltaContext;
 use super::{
     BACKUP_NAME_PREFIX, BackupSentinelDto, BackupSentinelDtoV2, ExtendedMetadataDto,
@@ -47,6 +48,9 @@ pub struct PushArgs {
     pub full: bool,
     /// `--wait-for-archive`: hold sentinel upload until backup's WAL is in storage
     pub wait_for_archive: bool,
+    /// `--verify` / `WALG_VERIFY_PAGE_CHECKSUMS` on filesystem source; BASE_BACKUP
+    /// verifies server-side unless `no_verify_checksums`
+    pub verify_page_checksums: Option<VerifyOpts>,
 }
 
 /// Inputs to [`finalize_backup`], shared by the BASE_BACKUP & filesystem paths
@@ -204,6 +208,40 @@ pub(super) async fn finalize_backup(f: Finalize<'_>) -> Result<()> {
         compressed_size,
     );
     println!("{backup_name}");
+    Ok(())
+}
+
+/// Claim `name` before uploading data so pushes landing on one start LSN can't
+/// overwrite each other. No-op on backends without atomic create. Mirrors
+/// wal-g's reserveBackupName, so either tool sees the other's claims
+pub(super) async fn reserve_backup_name(storage: &DynStorage, name: &str) -> Result<()> {
+    use crate::pg::{BACKUP_RESERVATIONS_FOLDER, BASEBACKUP_FOLDER};
+    let key = format!("{BACKUP_RESERVATIONS_FOLDER}/{BASEBACKUP_FOLDER}/{name}.json");
+    let marker = serde_json::to_vec(&serde_json::json!({
+        "host": hostname(),
+        "pid": std::process::id(),
+        "created_at": Timestamp::now(),
+    }))?;
+    let len = marker.len() as u64;
+    let body: AsyncReader = Box::pin(std::io::Cursor::new(marker));
+    // Lost response retried into 412 also lands here, refusing is the safe side
+    match storage.put_if_absent(&key, body, Some(len)).await {
+        Ok(PutIfAbsentOutcome::Created) => {}
+        Ok(PutIfAbsentOutcome::AlreadyExists) => {
+            bail!("cannot reserve backup name {name} ({key} exists), no backup data uploaded")
+        }
+        Err(StorageError::Unimplemented(_)) => return Ok(()),
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("reserve {key}"))),
+    }
+    // Writers predating reservations leave only sentinel or data behind
+    if storage.exists(&sentinel_key(name)).await? {
+        bail!("backup {name} already exists");
+    }
+    let data = format!("{BASEBACKUP_FOLDER}/{name}/");
+    let mut objects = storage.list(&data).await?;
+    if objects.try_next().await?.is_some() {
+        bail!("backup data for {name} already exists");
+    }
     Ok(())
 }
 
@@ -579,6 +617,48 @@ mod tests {
         bytes
     }
 
+    #[tokio::test]
+    async fn reserve_backup_name_claims_once_and_sees_legacy_backups() {
+        use crate::pg::backup::test_fixtures::{fault_store, fs_store, put_bytes};
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = fs_store(dir.path());
+        reserve_backup_name(&storage, "base_A").await.unwrap();
+        let marker = "backup_reservations/basebackups_005/base_A.json";
+        let mut body = Vec::new();
+        storage
+            .get(marker)
+            .await
+            .unwrap()
+            .read_to_end(&mut body)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["pid"], std::process::id());
+        let err = reserve_backup_name(&storage, "base_A").await.unwrap_err();
+        assert!(err.to_string().contains("cannot reserve"), "{err}");
+
+        put_bytes(&storage, &sentinel_key("base_B"), vec![]).await;
+        let err = reserve_backup_name(&storage, "base_B").await.unwrap_err();
+        assert_eq!(err.to_string(), "backup base_B already exists");
+        put_bytes(
+            &storage,
+            "basebackups_005/base_C/tar_partitions/part_1.tar",
+            vec![],
+        )
+        .await;
+        let err = reserve_backup_name(&storage, "base_C").await.unwrap_err();
+        assert_eq!(err.to_string(), "backup data for base_C already exists");
+
+        // no atomic create: skip, like wal-g
+        let plain = fault_store(storage, |_, _| false);
+        reserve_backup_name(&plain, "base_C").await.unwrap();
+
+        let blocked = fs_store(&dir.path().join("blocked"));
+        put_bytes(&blocked, "backup_reservations", vec![]).await;
+        let err = reserve_backup_name(&blocked, "base_D").await.unwrap_err();
+        assert!(err.to_string().starts_with("reserve "), "{err}");
+    }
     #[test]
     fn delta_failure_yields_plain_full_name() {
         // wal-g `_D_` suffix only when increment generation ran; a failed delta

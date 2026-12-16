@@ -35,7 +35,12 @@ pub struct PgConfig {
 
 impl PgConfig {
     pub fn resolve(vars: &Vars) -> Result<Self> {
-        let host = vars.get("PGHOST").unwrap_or_else(|| "localhost".into());
+        // libpq: dial PGHOSTADDR, verify cert & send SNI for PGHOST
+        let name = vars.get("PGHOST");
+        let (host, tls_server_name) = match vars.get("PGHOSTADDR").filter(|a| !a.is_empty()) {
+            Some(addr) => (addr, name),
+            None => (name.unwrap_or_else(|| "localhost".into()), None),
+        };
         let port: u16 = vars
             .get("PGPORT")
             .unwrap_or_else(|| "5432".into())
@@ -61,7 +66,7 @@ impl PgConfig {
             application_name: "walrus".into(),
             sslmode,
             tls,
-            tls_server_name: None,
+            tls_server_name,
         })
     }
 
@@ -135,13 +140,12 @@ impl ReplicationConn {
             tracing::debug!(path = %path, "replication socket via unix domain");
             (Box::new(sock), false)
         } else {
-            let addr = format!("{}:{}", cfg.host, cfg.port);
-            let raw = TcpStream::connect(&addr)
+            let raw = TcpStream::connect((cfg.host.as_str(), cfg.port))
                 .await
-                .with_context(|| format!("connect to {addr}"))?;
+                .with_context(|| format!("connect to {}:{}", cfg.host, cfg.port))?;
             let (sock, used_tls) = maybe_upgrade(raw, cfg.tls_name(), cfg.sslmode, &cfg.tls)
                 .await
-                .with_context(|| format!("tls negotiation against {addr}"))?;
+                .with_context(|| format!("tls negotiation against {}:{}", cfg.host, cfg.port))?;
             if used_tls {
                 tracing::debug!(host = %cfg.host, "tls established for replication socket");
             } else if cfg.sslmode != SslMode::Disable {
@@ -1547,7 +1551,7 @@ aVYrh1z7RHHJfdJ1VkUXYWVDsS2hRANCAAQusN3YkjKgGK2v0vxGR2L+O3ycRHIc\n\
     /// them the test reruns itself with them removed
     #[test]
     fn resolve_defaults_without_pg_env() {
-        const KEYS: [&str; 3] = ["PGPORT", "PGUSER", "USER"];
+        const KEYS: [&str; 5] = ["PGHOST", "PGHOSTADDR", "PGPORT", "PGUSER", "USER"];
         if KEYS.iter().any(|k| std::env::var_os(k).is_some()) {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child.args([
@@ -1568,6 +1572,11 @@ aVYrh1z7RHHJfdJ1VkUXYWVDsS2hRANCAAQusN3YkjKgGK2v0vxGR2L+O3ycRHIc\n\
         std::fs::write(&path, "PGUSER=u\n").unwrap();
         let cfg = PgConfig::resolve(&Vars::load(&path).unwrap()).unwrap();
         assert_eq!((cfg.port, cfg.user.as_str()), (5432, "u"));
+        assert_eq!(cfg.tls_name(), "localhost");
+
+        std::fs::write(&path, "PGUSER=u\nPGHOST=db\nPGHOSTADDR=10.0.0.5\n").unwrap();
+        let cfg = PgConfig::resolve(&Vars::load(&path).unwrap()).unwrap();
+        assert_eq!((cfg.host.as_str(), cfg.tls_name()), ("10.0.0.5", "db"));
     }
 
     #[test]

@@ -375,14 +375,14 @@ fn page_lsn(h: &[u8]) -> u64 {
 }
 
 /// `PageIsNew`: `pd_upper == 0` (offset 14). A vacuumed/never-initialised page
-fn page_is_new(h: &[u8]) -> bool {
+pub(crate) fn page_is_new(h: &[u8]) -> bool {
     u16::from_le_bytes(h[14..16].try_into().unwrap()) == 0
 }
 
 /// Mirrors wal-g `PageHeader.isValid`: flag/offset sanity plus a non-zero LSN
 /// and a `BLCKSZ`-matching size/version. A page failing this is torn or not a
 /// standard heap page, so its LSN can't be trusted for the filter
-fn page_is_valid(h: &[u8]) -> bool {
+pub(crate) fn page_is_valid(h: &[u8]) -> bool {
     let pd_flags = u16::from_le_bytes(h[10..12].try_into().unwrap());
     let pd_lower = u16::from_le_bytes(h[12..14].try_into().unwrap());
     let pd_upper = u16::from_le_bytes(h[14..16].try_into().unwrap());

@@ -192,7 +192,10 @@ async fn client_accepts_walg_bare_reply() {
     let err = walrus::daemon::client::run(&socket, fetch(), to, to)
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("archive not found"), "got: {err}");
+    assert!(
+        err.is::<walrus::pg::wal::fetch::ArchiveNotFound>(),
+        "got: {err}"
+    );
     server.await.unwrap();
 }
 

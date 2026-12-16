@@ -436,6 +436,8 @@ async fn plan_everything(
     }
     let mut objects = Vec::new();
     enumerate_and_filter(storage, None, &mut objects, |_| true).await?;
+    let reservations = Some(crate::pg::BACKUP_RESERVATIONS_FOLDER);
+    enumerate_and_filter(storage, reservations, &mut objects, |_| true).await?;
     Ok(DeletePlan {
         objects,
         kept_permanent_backups: Vec::new(),
@@ -655,12 +657,18 @@ where
 }
 
 async fn execute_delete(storage: &DynStorage, keys: &[String]) -> Result<()> {
+    let mut failed = 0;
     for k in keys {
-        if let Err(e) = storage.delete(k).await {
-            tracing::warn!(target: "delete", "delete {k}: {e:#}");
-        } else {
-            tracing::info!(target: "delete", "deleted {k}");
+        match storage.delete(k).await {
+            Ok(()) => tracing::info!(target: "delete", "deleted {k}"),
+            Err(e) => {
+                tracing::warn!(target: "delete", "delete {k}: {e:#}");
+                failed += 1;
+            }
         }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} deletions failed", keys.len());
     }
     Ok(())
 }
@@ -1144,6 +1152,11 @@ mod tests {
         );
         let plan = plan_everything(&storage, &backups, true).await.unwrap();
         assert!(plan.objects.is_empty());
+
+        let marker = format!("{}/x/base_1.json", crate::pg::BACKUP_RESERVATIONS_FOLDER);
+        crate::pg::backup::test_fixtures::put_bytes(&storage, &marker, vec![]).await;
+        let plan = plan_everything(&storage, &[], false).await.unwrap();
+        assert_eq!(plan.objects, [marker]);
     }
 
     #[tokio::test]
@@ -1300,19 +1313,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_surfaces_list_error_and_tolerates_delete_error() {
+    async fn handle_surfaces_list_and_delete_errors() {
         use crate::pg::backup::test_fixtures::{Op, fault_store, put_bytes};
         let (_d, inner) = empty_store();
         let seg = format!("{}/000000010000000000000001", crate::pg::WAL_FOLDER);
         put_bytes(&inner, &seg, vec![]).await;
         let op = DeleteOp::Everything { force: false };
         let deny_delete = fault_store(inner.clone(), |op, _| op == Op::Delete);
-        let plan = handle(deny_delete, op.clone(), true).await.unwrap();
-        assert_eq!(plan.objects, std::slice::from_ref(&seg));
-        assert!(
-            inner.exists(&seg).await.unwrap(),
-            "failed delete is skipped"
-        );
+        let err = handle(deny_delete, op.clone(), true).await.unwrap_err();
+        assert_eq!(err.to_string(), "1 of 1 deletions failed");
+        assert!(inner.exists(&seg).await.unwrap());
 
         let deny_wal_list = fault_store(inner, |op, p| op == Op::List && p.starts_with("wal"));
         let err = handle(deny_wal_list, op, false).await.unwrap_err();

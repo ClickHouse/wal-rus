@@ -9,7 +9,10 @@ use futures::stream::{self, StreamExt};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
-use super::{AsyncReader, CopySource, ObjectMeta, ObjectStream, Result, Storage, StorageError};
+use super::{
+    AsyncReader, CopySource, ObjectMeta, ObjectStream, PutIfAbsentOutcome, Result, Storage,
+    StorageError,
+};
 
 pub struct FsStorage {
     root: PathBuf,
@@ -25,6 +28,38 @@ impl FsStorage {
     fn full(&self, key: &str) -> PathBuf {
         self.root.join(key)
     }
+
+    /// Path of `key` with parent dirs created
+    async fn prepare(&self, key: &str) -> Result<PathBuf> {
+        let path = self.full(key);
+        fs::create_dir_all(path.parent().unwrap_or(&self.root)).await?;
+        Ok(path)
+    }
+
+    /// Write `body` to a synced tmp sibling of `key`'s path, returning both paths
+    async fn write_tmp(&self, key: &str, body: AsyncReader) -> Result<(PathBuf, PathBuf)> {
+        let final_path = self.prepare(key).await?;
+        let tmp_path = tmp_sibling(&final_path);
+        let tmp = fs::File::create(&tmp_path).await?;
+        fill(tmp, &tmp_path, body).await?;
+        Ok((tmp_path, final_path))
+    }
+}
+
+/// Copy `body` into `file` & sync, removing `path` on failure
+async fn fill(mut file: fs::File, path: &Path, mut body: AsyncReader) -> Result<()> {
+    let written = async {
+        tokio::io::copy(&mut body, &mut file).await?;
+        file.flush().await?;
+        file.sync_all().await
+    }
+    .await;
+    drop(file);
+    if let Err(e) = written {
+        let _ = fs::remove_file(path).await;
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 /// tmp lives next to final so rename stays on same fs
@@ -45,27 +80,30 @@ impl Storage for FsStorage {
         format!("file://{}", self.root.display())
     }
 
-    async fn put(&self, key: &str, mut body: AsyncReader, _size_hint: Option<u64>) -> Result<()> {
-        let final_path = self.full(key);
-        if let Some(parent) = final_path.parent() {
-            fs::create_dir_all(parent).await?;
-        }
-        let tmp_path = tmp_sibling(&final_path);
-        let mut tmp = fs::File::create(&tmp_path).await?;
-        match tokio::io::copy(&mut body, &mut tmp).await {
-            Ok(_) => {
-                tmp.flush().await?;
-                tmp.sync_all().await?;
-                drop(tmp);
-                fs::rename(&tmp_path, &final_path).await?;
-                Ok(())
+    async fn put(&self, key: &str, body: AsyncReader, _size_hint: Option<u64>) -> Result<()> {
+        let (tmp_path, final_path) = self.write_tmp(key, body).await?;
+        fs::rename(&tmp_path, &final_path).await?;
+        Ok(())
+    }
+
+    async fn put_if_absent(
+        &self,
+        key: &str,
+        body: AsyncReader,
+        _size_hint: Option<u64>,
+    ) -> Result<PutIfAbsentOutcome> {
+        // O_EXCL on final key, hard links fail on CIFS, FAT & many FUSE mounts.
+        // Body is briefly partial at final key, fine for existence-only claims
+        let final_path = self.prepare(key).await?;
+        let file = match fs::File::create_new(&final_path).await {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Ok(PutIfAbsentOutcome::AlreadyExists);
             }
-            Err(e) => {
-                drop(tmp);
-                let _ = fs::remove_file(&tmp_path).await;
-                Err(e.into())
-            }
-        }
+            Err(e) => return Err(e.into()),
+        };
+        fill(file, &final_path, body).await?;
+        Ok(PutIfAbsentOutcome::Created)
     }
 
     async fn get(&self, key: &str) -> Result<AsyncReader> {
@@ -117,10 +155,7 @@ impl Storage for FsStorage {
         if src.backend != "fs" {
             return Err(StorageError::Unimplemented("copy_within backend mismatch"));
         }
-        let final_path = self.full(dst_key);
-        if let Some(parent) = final_path.parent() {
-            fs::create_dir_all(parent).await?;
-        }
+        let final_path = self.prepare(dst_key).await?;
         let tmp_path = tmp_sibling(&final_path);
         // fs::copy uses copy_file_range / reflink where kernel supports it
         match fs::copy(&src.key, &tmp_path).await {
@@ -260,6 +295,43 @@ mod tests {
             dst.copy_within(&mismatched, "x").await,
             Err(StorageError::Unimplemented(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn put_if_absent_keeps_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStorage::new(dir.path()).unwrap();
+        for (body, want) in [
+            (b"a", PutIfAbsentOutcome::Created),
+            (b"b", PutIfAbsentOutcome::AlreadyExists),
+        ] {
+            let got = s.put_if_absent("d/k", reader(body), None).await.unwrap();
+            assert_eq!(got, want);
+        }
+        assert_eq!(std::fs::read(dir.path().join("d/k")).unwrap(), b"a");
+        assert_eq!(std::fs::read_dir(dir.path().join("d")).unwrap().count(), 1);
+    }
+
+    /// Reader failing every read
+    struct Fail;
+
+    impl tokio::io::AsyncRead for Fail {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("boom")))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_body_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStorage::new(dir.path()).unwrap();
+        assert!(s.put("d/k", Box::pin(Fail), None).await.is_err());
+        assert!(s.put_if_absent("d/k", Box::pin(Fail), None).await.is_err());
+        assert_eq!(std::fs::read_dir(dir.path().join("d")).unwrap().count(), 0);
     }
 
     #[tokio::test]

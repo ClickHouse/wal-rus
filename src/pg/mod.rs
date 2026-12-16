@@ -8,6 +8,9 @@ pub use pg_walparser as walparser;
 
 pub const WAL_FOLDER: &str = "wal_005";
 pub const BASEBACKUP_FOLDER: &str = "basebackups_005";
+/// Outside basebackups_005 so retention never frees a name an uploader may
+/// still be writing to. Matches wal-g
+pub const BACKUP_RESERVATIONS_FOLDER: &str = "backup_reservations";
 
 /// Fold 1..=max_digits ascii hex bytes into u64; rejects sign, prefix,
 /// whitespace. Callers slice with `.get(..n)` to stay panic-free on

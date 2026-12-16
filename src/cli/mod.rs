@@ -183,11 +183,15 @@ pub enum Cmd {
         /// Pass NOVERIFY_CHECKSUMS / VERIFY_CHECKSUMS false to BASE_BACKUP
         #[arg(long)]
         no_verify_checksums: bool,
-        /// wal-g `--verify`/`-v`: accepted for CLI parity. walrus relies on
-        /// BASE_BACKUP server-side checksum verification and does not implement
-        /// wal-g's corrupt-block storing (`WALG_VERIFY_PAGE_CHECKSUMS`)
+        /// Verify page checksums, recording corrupt blocks in files_metadata.json.
+        /// Also `WALG_VERIFY_PAGE_CHECKSUMS`. BASE_BACKUP source verifies
+        /// server-side regardless
         #[arg(long, short = 'v')]
         verify: bool,
+        /// Record every corrupt block, not first 10 per file. Also
+        /// `WALG_STORE_ALL_CORRUPT_BLOCKS`
+        #[arg(long, short = 's')]
+        store_all_corrupt: bool,
         /// Override `WALG_TAR_SIZE_THRESHOLD` (bytes); 0 = fall back to
         /// WALG_TAR_SIZE_THRESHOLD, then the 1 GiB default
         #[arg(long, default_value_t = 0u64)]
@@ -441,6 +445,17 @@ impl Cli {
     /// Multi-thread only where concurrent CPU work (compress/encrypt/TLS)
     /// exists today; everything else keeps the single-thread footprint
     /// (one malloc arena, no worker stacks)
+    pub fn fetches_wal(&self) -> bool {
+        matches!(
+            self.cmd,
+            Cmd::WalFetch { .. }
+                | Cmd::DaemonClient {
+                    op: DaemonOp::WalFetch { .. },
+                    ..
+                }
+        )
+    }
+
     pub fn worker_threads(&self, vars: &Vars) -> Result<usize> {
         if let Some(n) = self.threads.or_else(|| {
             vars.get("WALG_THREADS")
@@ -568,13 +583,9 @@ impl Cli {
                 increment_format,
                 full,
                 verify,
+                store_all_corrupt,
                 wait_for_archive,
             } => {
-                if verify {
-                    tracing::debug!(
-                        "--verify accepted; relying on BASE_BACKUP server-side checksum verification"
-                    );
-                }
                 let s = Settings::resolve(&vars, config_path.clone())?;
                 let storage = s.build_storage()?;
                 let cfg = PgConfig::resolve(&vars)?;
@@ -600,6 +611,13 @@ impl Cli {
                     increment_format: increment_format.into(),
                     full,
                     wait_for_archive,
+                    verify_page_checksums: (verify
+                        || vars.bool("WALG_VERIFY_PAGE_CHECKSUMS", false)?)
+                    .then_some(backup::page_verify::VerifyOpts {
+                        retry: vars.bool("WALG_VERIFY_PAGE_CHECKSUMS_RETRY", true)?,
+                        store_all: store_all_corrupt
+                            || vars.bool("WALG_STORE_ALL_CORRUPT_BLOCKS", false)?,
+                    }),
                 };
                 backup::push::handle(&s, storage, args, cfg).await
             }
@@ -858,6 +876,16 @@ mod tests {
         for flag in ["--verify", "-v"] {
             let cli = Cli::parse_from(["walrus", "backup-push", "/d", flag]);
             assert!(matches!(cli.cmd, Cmd::BackupPush { verify: true, .. }));
+        }
+        for flag in ["--store-all-corrupt", "-s"] {
+            let cli = Cli::parse_from(["walrus", "backup-push", "/d", flag]);
+            assert!(matches!(
+                cli.cmd,
+                Cmd::BackupPush {
+                    store_all_corrupt: true,
+                    ..
+                }
+            ));
         }
     }
 

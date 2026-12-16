@@ -119,8 +119,8 @@ Server name: verify-full checks the cert, and SNI is sent, against
 `PgConfig::tls_server_name` when set, else `host`. This splits the name
 from the dial address the way libpq splits `host` from `hostaddr`, for
 callers that dial an IP whose cert carries only DNS SANs. Matching is
-rustls/webpki SAN-only, with no CN fallback. `PgConfig::resolve` leaves it
-unset; library callers set it.
+rustls/webpki SAN-only, with no CN fallback. `PgConfig::resolve` sets it to
+`PGHOST` when `PGHOSTADDR` is set, dialing `PGHOSTADDR` instead.
 
 ## Tar streamer
 
@@ -215,6 +215,12 @@ WAL `[(start_lsn-1)/seg_size, (finish_lsn-1)/seg_size]` inclusive.
 `delete` is dry-run by default, `--confirm` executes; the plan struct is
 returned so tests assert without parsing logs. `delete target` BFS-walks
 the increment graph for dependants.
+
+`backup-push` claims its name before uploading data via create-if-absent of
+`backup_reservations/basebackups_005/<name>.json` (wal-g's
+`reserveBackupName`), refusing when the claim, sentinel or data already
+exists. Names come from start segment, so standby pushes within one segment
+collide. Only `delete everything` removes reservations.
 
 `copy` reuses source credentials for the destination URI, stream-through
 for cross-backend. A single backup's WAL window is `[start_seg,

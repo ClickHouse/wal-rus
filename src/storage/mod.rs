@@ -117,6 +117,14 @@ impl From<reqwest::Error> for StorageError {
 
 pub type Result<T> = std::result::Result<T, StorageError>;
 
+/// Outcome of [`Storage::put_if_absent`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutIfAbsentOutcome {
+    Created,
+    /// Existing object left untouched
+    AlreadyExists,
+}
+
 /// Object storage backend
 ///
 /// Implementations stream uploads & downloads, no full-segment buffering
@@ -127,6 +135,19 @@ pub trait Storage: Send + Sync {
 
     /// Upload object. `size_hint` lets s3 backend pick single-PUT vs multipart
     async fn put(&self, key: &str, body: AsyncReader, size_hint: Option<u64>) -> Result<()>;
+
+    /// Upload only if `key` is absent, via backend atomic create (S3
+    /// `If-None-Match: *`, GCS `ifGenerationMatch=0`). Backends without
+    /// conditional writes return `Unimplemented` so callers can fall back to `put`
+    async fn put_if_absent(
+        &self,
+        key: &str,
+        body: AsyncReader,
+        size_hint: Option<u64>,
+    ) -> Result<PutIfAbsentOutcome> {
+        let _ = (key, body, size_hint);
+        Err(StorageError::Unimplemented("put_if_absent"))
+    }
 
     /// Download object as streaming reader
     async fn get(&self, key: &str) -> Result<AsyncReader>;

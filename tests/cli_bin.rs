@@ -68,10 +68,24 @@ fn error_path_returns_exit_failure() {
         .args(["wal-fetch", "000000010000000000000001", "/dev/null"])
         .status()
         .unwrap();
-    assert!(
-        !status.success(),
-        "wal-fetch without storage configured should fail"
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "no storage is an operational failure"
     );
+}
+
+#[test]
+fn wal_fetch_miss_exits_74() {
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("dst");
+    let status = walrus_bin()
+        .env("WALG_FILE_PREFIX", dir.path())
+        .args(["wal-fetch", "000000010000000000000001"])
+        .arg(&dst)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(74));
 }
 
 #[test]
@@ -220,14 +234,6 @@ fn dispatch_bail_arms_return_failure() {
     assert!(fail(&["delete", "before", "FULL", "x"]));
     // --user-data invalid JSON bails before any PG connection
     assert!(fail(&["backup-push", "--user-data", "{not json"]));
-    // debug level so the --verify notice formats
-    let verify = walrus_bin()
-        .env("WALG_FILE_PREFIX", dir.path())
-        .env("WALG_LOG_LEVEL", "debug")
-        .args(["backup-push", "--verify", "--user-data", "{not json"])
-        .status()
-        .unwrap();
-    assert!(!verify.success());
     assert!(fail(&["backup-push", "--tar-size-threshold", "1", dst]));
     assert!(fail(&["wal-receive", dst]));
 
