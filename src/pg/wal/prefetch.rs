@@ -14,7 +14,15 @@
 //!
 //! Invoked two ways, mirroring wal-g: standalone (`walrus wal-prefetch`, also
 //! the fork target) and triggered from wal-fetch (see `fetch::trigger_prefetch`).
+//!
+//! With `WALG_PREWARM_DIR` set, each segment this module downloads also yields
+//! `<prewarm_dir>/<seg>.blk`: its de-duplicated block locations in the wal-g
+//! sidecar format, so a recovery prewarmer can read those pages into
+//! shared_buffers ahead of redo. Records crossing a segment boundary are
+//! skipped.
 
+use std::collections::HashSet;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -73,6 +81,9 @@ pub async fn handle(
 
     // Match wal-g: try to remove prefetched segments older than `seed`.
     let _ = cleanup_stale(&pre, &run, seed_seg).await;
+    if let Some(dir) = &settings.prewarm_dir {
+        let _ = cleanup_stale(dir, dir, seed_seg).await;
+    }
 
     let seg_size = wal_segment_size();
     let mut next = seed_seg.next(seg_size);
@@ -129,15 +140,53 @@ async fn fetch_one(
     // it grow and reuse it rather than re-downloading. Promote by rename on
     // completion. Ok(false): another prefetcher already owns running/<seg>
     if download_to_running(settings, &storage, name, running).await? {
+        // Hold the inode open across the rename so a wal-fetch promoting
+        // `ready` into pg_wal can't pull it out from under the parse
+        let prewarm = (settings.prewarm_dir.clone()).map(|dir| (dir, std::fs::File::open(running)));
         let promoted = fs::rename(running, ready).await;
         promoted.context("move completed prefetch into place")?;
+        if let Some((dir, seg)) = prewarm {
+            let seg_name = name.to_owned();
+            let r = tokio::task::spawn_blocking(move || write_prewarm(&dir, &seg_name, seg?)).await;
+            if let Err(e) = r.map_err(anyhow::Error::from).and_then(|r| r) {
+                tracing::warn!(target: "wal_prewarm", "skip {name}: {e:#}");
+            }
+        }
     }
+    Ok(())
+}
+
+/// Parse a downloaded segment & atomically publish `<dir>/<name>.blk`: its
+/// main fork blocks, first reference order. The tuples carry no fork, so other
+/// forks' block numbers would read the wrong main fork pages. Blocks redo
+/// rebuilds from a full page image stay listed: loading one first makes the
+/// prewarmer, not the startup process, evict and write back the buffer redo
+/// will take
+fn write_prewarm(dir: &Path, name: &str, mut seg: std::fs::File) -> Result<()> {
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut seg, &mut bytes).context("read segment")?;
+    let (mut seen, mut locs) = (HashSet::new(), Vec::new());
+    crate::pg::walparser::walk_segment_block_headers(&bytes, |h| {
+        if h.fork_num() == 0 && seen.insert(h.location) {
+            locs.push(h.location);
+        }
+    })
+    .context("parse segment")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let tmp = dir.join(format!("{name}.blk.tmp"));
+    let mut w = BufWriter::new(std::fs::File::create(&tmp).context("create .blk.tmp")?);
+    crate::pg::walparser::write_locations_to(&mut w, &locs).context("write .blk.tmp")?;
+    w.flush().context("write .blk.tmp")?;
+    drop(w);
+    std::fs::rename(&tmp, dir.join(format!("{name}.blk"))).context("publish .blk")?;
     Ok(())
 }
 
 /// Remove staged segments older than `current` (already replayed) from both the
 /// ready dir & `running/`, matching wal-g CleanupPrefetchDirectories. Entries
-/// that don't parse as a segment name (`running/` itself, `.history`) are left
+/// that don't parse as a segment name (`running/` itself, `.history`) are left.
+/// Also sweeps the prewarm dir's `<seg>.blk` / `.blk.tmp` (consumers normally
+/// delete them; this is the backstop)
 async fn cleanup_stale(pre: &Path, run: &Path, current: SegmentName) -> std::io::Result<()> {
     for dir in [pre, run] {
         let mut rd = fs::read_dir(dir).await?;
@@ -145,6 +194,7 @@ async fn cleanup_stale(pre: &Path, run: &Path, current: SegmentName) -> std::io:
             let drop_it = entry
                 .file_name()
                 .to_str()
+                .map(|n| n.trim_end_matches(".tmp").trim_end_matches(".blk"))
                 .and_then(|n| SegmentName::parse(n).ok())
                 .is_some_and(|seg| seg < current);
             if drop_it {
@@ -159,6 +209,7 @@ async fn cleanup_stale(pre: &Path, run: &Path, current: SegmentName) -> std::io:
 mod tests {
     use super::*;
     use crate::pg::backup::test_fixtures::{fs_store, put_bytes, trace_all};
+    use crate::pg::walparser::BlockLocation;
 
     const SEED: &str = "000000010000000000000001";
 
@@ -202,5 +253,74 @@ mod tests {
             .await
             .unwrap();
         assert!(!fs::try_exists(&ready).await.unwrap());
+    }
+
+    fn ls(dir: &Path) -> Vec<String> {
+        let rd = std::fs::read_dir(dir).unwrap();
+        let mut names: Vec<_> = rd
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn read_blk(path: &Path) -> Vec<u32> {
+        let b = std::fs::read(path).unwrap();
+        let (tuples, term) = b.split_at(b.len() - 16);
+        assert_eq!(term, [0u8; 16]);
+        let locs = tuples.chunks(16);
+        let locs = locs.map(|c| BlockLocation::from_le_bytes(c.try_into().unwrap()));
+        locs.map(|l| l.block_no).collect()
+    }
+
+    #[tokio::test]
+    async fn prewarm_writes_main_fork_block_list() {
+        use crate::pg::backup::test_fixtures::one_record_segment;
+        let dir = tempfile::tempdir().unwrap();
+        let s = fs_store(&dir.path().join("store"));
+        let pg_wal = dir.path().join("pg_wal");
+        let warm = dir.path().join("warm");
+        let pre = prefetch_dir(&pg_wal, None);
+        // block 5 is a visibility map reference, which the list leaves out
+        let mut vm = one_record_segment(5);
+        let flags = 40 + crate::pg::walparser::X_LOG_RECORD_HEADER_SIZE + 1;
+        assert_eq!((vm[flags - 1], vm[flags]), (0, 0));
+        vm[flags] = 2;
+        let segment = [
+            one_record_segment(7),
+            vm,
+            one_record_segment(9),
+            one_record_segment(7),
+        ]
+        .concat();
+        put_bytes(&s, &format!("wal_005/{}", seg(2)), segment.clone()).await;
+        put_bytes(&s, &format!("wal_005/{}", seg(3)), vec![0xff; 8192]).await;
+        let mut settings = Settings {
+            compression: crate::compression::Method::None,
+            download_concurrency: 2,
+            ..Default::default()
+        };
+        // unset: segment prefetched, no block list anywhere
+        handle(&settings, s.clone(), SEED, &pg_wal, 1)
+            .await
+            .unwrap();
+        assert!(fs::try_exists(pre.join(seg(2))).await.unwrap());
+        assert!(!fs::try_exists(&warm).await.unwrap());
+
+        fs::remove_file(pre.join(seg(2))).await.unwrap();
+        settings.prewarm_dir = Some(warm.clone());
+        handle(&settings, s.clone(), SEED, &pg_wal, 2)
+            .await
+            .unwrap();
+        assert_eq!(read_blk(&warm.join(format!("{}.blk", seg(2)))), [7, 9]);
+        // unparseable segment: still prefetched, no .blk, no .tmp
+        assert!(fs::try_exists(pre.join(seg(3))).await.unwrap());
+        assert_eq!(ls(&warm), [format!("{}.blk", seg(2))]);
+
+        // stale .blk / .blk.tmp swept once the seed moves past them
+        std::fs::write(warm.join(format!("{}.blk.tmp", seg(1))), b"").unwrap();
+        std::fs::write(warm.join("keep"), b"").unwrap();
+        handle(&settings, s, &seg(3), &pg_wal, 1).await.unwrap();
+        assert_eq!(ls(&warm), ["keep"]);
     }
 }
