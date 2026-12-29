@@ -902,7 +902,14 @@ fn walk_data_dir(
 }
 
 fn walk_dir(dir: &Path, rel_prefix: &str, out: &mut WalkSink) -> Result<()> {
-    let read = std::fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))?;
+    let read = match std::fs::read_dir(dir) {
+        Ok(read) => read,
+        // dropped database or tablespace, WAL replay removes it anyway
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !rel_prefix.is_empty() => {
+            return Ok(());
+        }
+        Err(e) => return Err(e).with_context(|| format!("read_dir {}", dir.display())),
+    };
     for entry in read {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -922,8 +929,25 @@ fn walk_dir(dir: &Path, rel_prefix: &str, out: &mut WalkSink) -> Result<()> {
             {
                 let target = std::fs::read_link(&abs)
                     .with_context(|| format!("readlink {}", abs.display()))?;
+                // DROP TABLESPACE keeps location dir, so missing one is unmounted
+                std::fs::metadata(&target)
+                    .with_context(|| format!("tablespace {oid} at {}", target.display()))?;
                 out.tablespaces.push((oid, target.display().to_string()));
                 walk_dir(&target, &rel, out)?;
+            } else if rel == "pg_wal"
+                && let Ok(meta) = std::fs::metadata(&abs)
+                && meta.is_dir()
+            {
+                // initdb --waldir links pg_wal elsewhere, PG won't start without
+                // it, so emit empty dir like BASE_BACKUP does
+                out.batcher.push(WalkEntry {
+                    kind: EntryKind::Dir,
+                    tar_path: rel,
+                    abs,
+                    size: 0,
+                    mode: meta.permissions().mode(),
+                    mtime: mtime_secs(&meta),
+                })?;
             }
             continue;
         }
@@ -1264,6 +1288,63 @@ mod tests {
 
         let pg_wal = entries.iter().find(|e| e.tar_path == "pg_wal").unwrap();
         assert!(matches!(pg_wal.kind, EntryKind::Dir));
+    }
+
+    #[tokio::test]
+    async fn walk_rejects_unmounted_tablespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pgdata");
+        write_file(&root, "PG_VERSION", b"16");
+        std::fs::create_dir_all(root.join("pg_tblspc")).unwrap();
+        let unmounted = dir.path().join("unmounted");
+        std::os::unix::fs::symlink(&unmounted, root.join("pg_tblspc/16384")).unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let err = tokio::task::spawn_blocking(move || walk_data_dir(&root, u64::MAX, tx))
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().starts_with("tablespace 16384 at "),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn walk_skips_dir_dropped_mid_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut out = WalkSink {
+            batcher: Batcher::new(u64::MAX, tx),
+            tablespaces: Vec::new(),
+            pg_control: None,
+        };
+        walk_dir(&dir.path().join("16384"), "base/16384", &mut out).unwrap();
+        assert_eq!(out.batcher.count, 0);
+    }
+
+    #[tokio::test]
+    async fn walk_keeps_symlinked_pg_wal_as_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pgdata");
+        write_file(&root, "PG_VERSION", b"16");
+        write_file(dir.path(), "wal/000000010000000000000001", b"walseg");
+        write_file(dir.path(), "elsewhere", b"");
+        std::os::unix::fs::symlink(dir.path().join("wal"), root.join("pg_wal")).unwrap();
+        // other links, and pg_wal linked to file, stay dropped
+        std::os::unix::fs::symlink(dir.path().join("wal"), root.join("other")).unwrap();
+        let file_root = dir.path().join("filelink");
+        write_file(&file_root, "PG_VERSION", b"16");
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), file_root.join("pg_wal")).unwrap();
+
+        let (entries, _) = walk_collect(&root, u64::MAX).await;
+        let mut paths: Vec<&str> = entries.iter().map(|e| e.tar_path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["PG_VERSION", "pg_wal"]);
+        let pg_wal = entries.iter().find(|e| e.tar_path == "pg_wal").unwrap();
+        assert!(matches!(pg_wal.kind, EntryKind::Dir));
+        let (entries, _) = walk_collect(&file_root, u64::MAX).await;
+        assert_eq!(entries.len(), 1);
     }
 
     /// pg_tblspc/<oid> symlinks: record (oid, on-disk target) and remap the
