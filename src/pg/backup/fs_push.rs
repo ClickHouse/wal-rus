@@ -239,8 +239,6 @@ pub async fn handle(
     )
     .await
     .context("read system_identifier")?;
-    let timeline =
-        query_u64(&mut conn, "SELECT timeline_id FROM pg_control_checkpoint()").await? as u32;
     let data_directory = pgdata
         .canonicalize()
         .unwrap_or_else(|_| pgdata.clone())
@@ -262,6 +260,10 @@ pub async fn handle(
     // pg_backup_start brackets the copy; the session must stay open until stop
     let label = format!("walrus {}", Timestamp::now().basic());
     let start_lsn = backup_start(&mut conn, &label, args.fast_checkpoint).await?;
+    // backup_label names backup start checkpoint (or restartpoint), earlier
+    // read can predate first checkpoint after promotion
+    let timeline =
+        query_u64(&mut conn, "SELECT timeline_id FROM pg_control_checkpoint()").await? as u32;
     tracing::info!(
         target: "backup_push",
         "pg_backup_start: lsn={} timeline={}",
@@ -281,6 +283,7 @@ pub async fn handle(
         &args,
         increment_format,
         pgdata.as_path(),
+        system_identifier,
         timeline,
         start_lsn,
     )
@@ -1052,17 +1055,11 @@ async fn build_delta_context(
     args: &PushArgs,
     increment_format: IncrementFormat,
     pgdata: &Path,
+    system_identifier: u64,
     timeline: u32,
     start_lsn: u64,
 ) -> Option<DeltaContext> {
-    let p = parent?;
-    if start_lsn <= p.start_lsn {
-        tracing::warn!(
-            target: "backup_push",
-            "new start LSN <= parent; producing a full backup",
-        );
-        return None;
-    }
+    let p = parent.filter(|p| p.is_base_for(system_identifier, timeline, start_lsn))?;
     let map = if args.delta_from_wal_summaries {
         push_common::build_delta_map_from_summaries(
             settings,
@@ -2150,7 +2147,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = fs_store(dir.path());
         let (settings, args) = (Settings::default(), PushArgs::default());
-        let build = |p, start| {
+        let build = |p, tli, start| {
             build_delta_context(
                 &settings,
                 &store,
@@ -2158,15 +2155,24 @@ mod tests {
                 &args,
                 IncrementFormat::Wi1,
                 dir.path(),
-                1,
+                7,
+                tli,
                 start,
             )
         };
         let parent = sample_parent(START_LSN);
+        let other_cluster = delta::PrevBackupInfo {
+            system_identifier: Some(8),
+            ..sample_parent(START_LSN)
+        };
         // new start not past parent
-        assert!(build(&parent, START_LSN).await.is_none());
+        assert!(build(&parent, 1, START_LSN).await.is_none());
+        // forked history: restored to new timeline, or another cluster
+        let later = START_LSN + (32 << 20);
+        assert!(build(&parent, 2, later).await.is_none());
+        assert!(build(&other_cluster, 1, later).await.is_none());
         // no WAL anywhere for the range
-        assert!(build(&parent, START_LSN + (32 << 20)).await.is_none());
+        assert!(build(&parent, 1, later).await.is_none());
     }
 
     /// Restore owner permissions so tempdir cleanup can recurse
