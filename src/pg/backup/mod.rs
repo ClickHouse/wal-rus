@@ -619,14 +619,22 @@ pub(crate) mod test_fixtures {
         CopyWithin,
     }
 
+    type FailFn = Box<dyn Fn(Op, &str) -> bool + Send + Sync>;
+
     /// Wrap `inner` and inject errors where `fail(op, key)` returns true.
     pub(crate) struct FaultStore {
         pub inner: DynStorage,
-        pub fail: fn(Op, &str) -> bool,
+        pub fail: FailFn,
     }
 
-    pub(crate) fn fault_store(inner: DynStorage, fail: fn(Op, &str) -> bool) -> DynStorage {
-        Arc::new(FaultStore { inner, fail })
+    pub(crate) fn fault_store(
+        inner: DynStorage,
+        fail: impl Fn(Op, &str) -> bool + Send + Sync + 'static,
+    ) -> DynStorage {
+        Arc::new(FaultStore {
+            inner,
+            fail: Box::new(fail),
+        })
     }
 
     fn fault(op: Op, key: &str) -> StorageError {
