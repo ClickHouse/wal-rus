@@ -174,22 +174,31 @@ impl Storage for FsStorage {
     }
 }
 
+/// None when entry is gone
+fn present<T>(r: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 async fn walk(dir: &Path, root: &Path, out: &mut Vec<ObjectMeta>) -> Result<()> {
     // recursive async walk via explicit stack, no Box::pin recursion
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let mut rd = match fs::read_dir(&d).await {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
+        let Some(mut rd) = present(fs::read_dir(&d).await)? else {
+            continue;
         };
         while let Some(entry) = rd.next_entry().await? {
-            let ft = entry.file_type().await?;
+            // in-progress puts rename their tmp file away
+            let Some(meta) = present(entry.metadata().await)? else {
+                continue;
+            };
             let path = entry.path();
-            if ft.is_dir() {
+            if meta.is_dir() {
                 stack.push(path);
-            } else if ft.is_file() {
-                let meta = entry.metadata().await?;
+            } else if meta.is_file() {
                 let key = path
                     .strip_prefix(root)
                     .expect("walk stays under root")
@@ -359,5 +368,23 @@ mod tests {
             .await;
         assert_eq!(keys, ["a"]);
         assert!(s.list("a/").await.is_err());
+    }
+
+    /// wal-push renames its tmp file away while --wait-for-archive lists
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_tolerates_concurrent_puts() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStorage::new(dir.path()).unwrap();
+        s.put("d/k", reader(b"x"), None).await.unwrap();
+        let writer = FsStorage::new(dir.path()).unwrap();
+        let puts = tokio::spawn(async move {
+            for _ in 0..300 {
+                writer.put("d/k", reader(b"x"), None).await.unwrap();
+            }
+        });
+        while !puts.is_finished() {
+            s.list("d/").await.map(drop).unwrap();
+        }
+        puts.await.unwrap();
     }
 }
