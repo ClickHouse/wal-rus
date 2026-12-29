@@ -241,23 +241,22 @@ pub(super) async fn reserve_backup_name(storage: &DynStorage, name: &str) -> Res
     let len = marker.len() as u64;
     let body: AsyncReader = Box::pin(std::io::Cursor::new(marker));
     // Lost response retried into 412 also lands here, refusing is the safe side
-    match storage.put_if_absent(&key, body, Some(len)).await {
-        Ok(PutIfAbsentOutcome::Created) => {
-            // Writers predating reservations leave only sentinel or data behind
-            if storage.exists(&sentinel_key(name)).await? {
-                bail!("backup {name} already exists");
-            }
-            let data = format!("{BASEBACKUP_FOLDER}/{name}/");
-            let mut objects = storage.list(&data).await?;
-            if objects.try_next().await?.is_some() {
-                bail!("backup data for {name} already exists");
-            }
-        }
+    let claimed = match storage.put_if_absent(&key, body, Some(len)).await {
+        Ok(PutIfAbsentOutcome::Created) => true,
+        Err(StorageError::Unimplemented(_)) => false,
         Ok(PutIfAbsentOutcome::AlreadyExists) => {
             bail!("cannot reserve backup name {name} ({key} exists), no backup data uploaded")
         }
-        Err(StorageError::Unimplemented(_)) => {}
         Err(e) => return Err(anyhow::Error::new(e).context(format!("reserve {key}"))),
+    };
+    // Writers without reservations leave only sentinel or data behind
+    if storage.exists(&sentinel_key(name)).await? {
+        bail!("backup {name} already exists");
+    }
+    let data = format!("{BASEBACKUP_FOLDER}/{name}/");
+    let mut objects = storage.list(&data).await?;
+    if claimed && objects.try_next().await?.is_some() {
+        bail!("backup data for {name} already exists");
     }
     for key in [metadata_key(name), wal_marker_key(name)] {
         upload_json(storage, &key, &serde_json::json!({})).await?;
@@ -690,8 +689,10 @@ mod tests {
         let err = reserve_backup_name(&storage, "base_C").await.unwrap_err();
         assert_eq!(err.to_string(), "backup data for base_C already exists");
 
-        // no atomic create: skip, like wal-g
+        // no atomic create: skip claim, still refuse existing backup
         let plain = fault_store(storage, |_, _| false);
+        let err = reserve_backup_name(&plain, "base_B").await.unwrap_err();
+        assert_eq!(err.to_string(), "backup base_B already exists");
         reserve_backup_name(&plain, "base_E").await.unwrap();
         ensure_not_swept(&plain, "base_E").await.unwrap();
 
