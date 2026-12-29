@@ -199,8 +199,10 @@ pub(super) async fn finalize_backup(f: Finalize<'_>) -> Result<()> {
     ensure_not_swept(storage, &backup_name).await?;
     let sentinel_key = sentinel_key(&backup_name);
     upload_json(storage, &sentinel_key, &v2).await?;
-    // Retention spares backup once it lists sentinel, sweep may have raced it
-    if let Err(e) = ensure_not_swept(storage, &backup_name).await {
+    // Retention spares backup once it lists sentinel, sweep may have raced it.
+    // Failed check proves nothing, so leaves backup published
+    if let Some(key) = swept_marker(storage, &backup_name).await? {
+        let e = swept_error(&key, &backup_name);
         let unpublished = storage.delete(&sentinel_key).await;
         return unpublished
             .with_context(|| format!("delete {sentinel_key} after: {e:#}"))
@@ -274,12 +276,24 @@ fn wal_marker_key(name: &str) -> String {
 /// backup's files & WAL when newer backup is its target. Placeholder
 /// `metadata.json` goes when backup files are swept, WAL marker with WAL
 async fn ensure_not_swept(storage: &DynStorage, name: &str) -> Result<()> {
+    match swept_marker(storage, name).await? {
+        Some(key) => Err(swept_error(&key, name)),
+        None => Ok(()),
+    }
+}
+
+/// In-progress marker confirmed missing, if any
+async fn swept_marker(storage: &DynStorage, name: &str) -> Result<Option<String>> {
     for key in [metadata_key(name), wal_marker_key(name)] {
         if !storage.exists(&key).await.context("check backup files")? {
-            bail!("{key} deleted mid-backup, likely by retention; backup {name} incomplete");
+            return Ok(Some(key));
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+fn swept_error(key: &str, name: &str) -> anyhow::Error {
+    anyhow::anyhow!("{key} deleted mid-backup, likely by retention; backup {name} incomplete")
 }
 
 async fn upload_json<T: serde::Serialize>(
@@ -1031,5 +1045,26 @@ mod tests {
             let published = storage.exists(&sentinel_key(name)).await.unwrap();
             assert_eq!(published, !can_delete);
         }
+    }
+
+    /// Marker check failing after publish says nothing about sweep
+    #[tokio::test]
+    async fn failed_check_after_sentinel_keeps_backup() {
+        use crate::pg::backup::test_fixtures::{Op, fault_store, fs_store};
+        use std::sync::atomic::AtomicBool;
+        let name = "base_000000010000000000000005";
+        let dir = tempfile::tempdir().unwrap();
+        let inner = fs_store(dir.path());
+        reserve_backup_name(&inner, name).await.unwrap();
+        let published = AtomicBool::new(false);
+        let storage = fault_store(inner.clone(), move |op, key| {
+            if op == Op::Put && key == sentinel_key(name) {
+                published.store(true, Ordering::Relaxed);
+            }
+            op == Op::Exists && published.load(Ordering::Relaxed)
+        });
+        let err = finalize_empty(&storage, name).await.unwrap_err();
+        assert_eq!(err.to_string(), "check backup files");
+        assert!(inner.exists(&sentinel_key(name)).await.unwrap());
     }
 }
