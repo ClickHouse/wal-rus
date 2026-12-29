@@ -152,7 +152,7 @@ fn load_cell(dir: &str, label: &str) -> Option<Cell> {
                     n += 1;
                 }
             }
-            (n > 0).then(|| sum / n as f64)
+            (n > 0).then_some(sum / n as f64)
         })
     };
     Some(Cell {
