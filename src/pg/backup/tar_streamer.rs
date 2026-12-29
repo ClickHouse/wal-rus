@@ -284,7 +284,8 @@ async fn run_async<R: AsyncRead + Send + Unpin + 'static>(
 pub(crate) enum DeltaClass {
     /// Not a paged file (or no delta map): pass body through unchanged
     Passthrough,
-    /// Paged file whose changed-block set intersects the file: emit increment
+    /// Paged file with tracked changes: emit increment, without blocks when only
+    /// size changed
     Increment {
         header_bytes: Vec<u8>,
         blocks: Vec<u32>,
@@ -328,33 +329,36 @@ pub(crate) fn classify_for_delta(
         Some(s) => s.into_iter().take_while(|b| *b < file_blocks).collect(),
         None => return DeltaClass::Skip,
     };
-    increment_class_for_blocks(ctx.format, entry_size, blocks_vec)
+    // Page LSNs of copied files predate parent, so increment would drop them
+    if blocks_vec.len() == file_blocks as usize {
+        return DeltaClass::Passthrough;
+    }
+    let (header_bytes, total_size) = increment_header(ctx.format, entry_size, &blocks_vec);
+    DeltaClass::Increment {
+        header_bytes,
+        blocks: blocks_vec,
+        total_size,
+    }
 }
 
-/// Build an increment from sorted block numbers within the file. Skip an empty set.
-pub(crate) fn increment_class_for_blocks(
+/// Encode increment header for sorted block numbers within file, returned with
+/// total increment size
+pub(crate) fn increment_header(
     format: IncrementFormat,
     entry_size: u64,
-    blocks: Vec<u32>,
-) -> DeltaClass {
-    if blocks.is_empty() {
-        return DeltaClass::Skip;
-    }
+    blocks: &[u32],
+) -> (Vec<u8>, u64) {
     let mut header_bytes = Vec::new();
     match format {
-        IncrementFormat::Wi1 => write_increment_header(&mut header_bytes, entry_size, &blocks),
+        IncrementFormat::Wi1 => write_increment_header(&mut header_bytes, entry_size, blocks),
         IncrementFormat::Native => {
             let trunc = (entry_size / PG_PAGE_SIZE) as u32;
-            write_native_increment_header(&mut header_bytes, trunc, &blocks)
+            write_native_increment_header(&mut header_bytes, trunc, blocks)
         }
     }
     .expect("Vec write is infallible");
     let total_size = header_bytes.len() as u64 + (blocks.len() as u64) * PG_PAGE_SIZE;
-    DeltaClass::Increment {
-        header_bytes,
-        blocks,
-        total_size,
-    }
+    (header_bytes, total_size)
 }
 
 // ─── PG page header (page-LSN final-state filter) ───────────────────────────
@@ -1279,8 +1283,8 @@ mod tests {
 
     #[tokio::test]
     async fn delta_filters_blocks_past_eof() {
-        // Delta map claims block 99 is dirty, but file only has 3 blocks.
-        // Streamer must filter & end up with nothing-to-emit → skip
+        // Delta map claims block 99 is dirty, but file only has 3 blocks, so it
+        // shrank: emit block-less increment carrying new size
         let rel_path = "base/16384/16404";
         let input = build_paged_tar(rel_path, 3, 0x55);
         let rel = crate::pg::walparser::RelFileNode {
@@ -1303,10 +1307,17 @@ mod tests {
                 ..Default::default()
             },
         );
-        let _parts = collect_parts(rx).await;
+        let parts = collect_parts(rx).await;
         let res = h.await.unwrap().unwrap();
         let meta = res.files.get(rel_path).expect("file metadata");
-        assert!(meta.is_skipped, "out-of-range blocks must skip the file");
+        assert!(meta.is_incremented && !meta.is_skipped);
+        let mut a = tar::Archive::new(parts[0].1.as_slice());
+        let entry = a.entries().unwrap().next().unwrap().unwrap();
+        let header = increment::read_increment_header(entry).unwrap();
+        assert_eq!(
+            (header.blocks, header.file_size),
+            (vec![], 3 * PG_PAGE_SIZE)
+        );
     }
 
     #[tokio::test]

@@ -36,7 +36,7 @@ use crate::pg::backup::page_verify::{PageChecker, VerifyOpts, VerifyingReader};
 use crate::pg::backup::push_common::{self, Finalize, PushArgs};
 use crate::pg::backup::tar_streamer::{
     DeltaClass, DeltaContext, IncrementBodyReader, PG_PAGE_HEADER_SIZE, PartWriter, ZERO_PAGE,
-    classify_for_delta, increment_class_for_blocks, page_changed_since,
+    classify_for_delta, increment_header, page_changed_since,
 };
 use crate::pg::backup::tarball::{Entry, Kind, Writer, poll_read_via_fill_buf};
 use crate::pg::backup::{
@@ -583,11 +583,7 @@ async fn append_entry(
             );
             Ok(false)
         }
-        DeltaClass::Increment {
-            mut header_bytes,
-            mut blocks,
-            mut total_size,
-        } => {
+        DeltaClass::Increment { blocks: cand, .. } => {
             // WAL/summary candidates over-mark: every block touched in the window,
             // including pages settled below the parent's start LSN. Drop those to
             // match wal-g selectivity. One fd for prepass and body so a concurrent
@@ -597,10 +593,8 @@ async fn append_entry(
                 .expect("increment implies delta context")
                 .format;
             let parent_start_lsn = delta_context.as_ref().and_then(|c| c.parent_start_lsn);
-            let cand_count = blocks.len();
             let abs = e.abs.clone();
-            let cand = std::mem::take(&mut blocks);
-            let (std_file, kept) = tokio::task::spawn_blocking(
+            let (std_file, blocks) = tokio::task::spawn_blocking(
                 move || -> Result<(Option<std::fs::File>, Vec<u32>)> {
                     let file = match std::fs::File::open(&abs) {
                         Ok(f) => f,
@@ -632,36 +626,7 @@ async fn append_entry(
                 return Ok(false);
             };
 
-            // Filter only drops in order, so equal counts ⇒ unchanged set: keep
-            // original header. Otherwise re-encode
-            if kept.len() != cand_count {
-                match increment_class_for_blocks(format, e.size, kept) {
-                    DeltaClass::Increment {
-                        header_bytes: h,
-                        blocks: b,
-                        total_size: t,
-                    } => {
-                        header_bytes = h;
-                        blocks = b;
-                        total_size = t;
-                    }
-                    _ => {
-                        res.files.insert(
-                            e.tar_path.clone(),
-                            FileDescription {
-                                is_incremented: false,
-                                is_skipped: true,
-                                mtime: mtime_dt(e.mtime),
-                                updates_count: 0,
-                                corrupt_blocks: None,
-                            },
-                        );
-                        return Ok(false);
-                    }
-                }
-            } else {
-                blocks = kept;
-            }
+            let (header_bytes, total_size) = increment_header(format, e.size, &blocks);
 
             // increment input reads every page up to last target, so all get checked
             let mut file = VerifyingReader::new(
@@ -1631,9 +1596,9 @@ mod tests {
 
     /// End-to-end through pack_worker: a paged file whose WAL-candidate blocks
     /// include one settled below the parent (trimmed out of the increment) and a
-    /// file whose only candidate settled below (skipped entirely)
+    /// file whose only candidate settled below (increment without blocks)
     #[tokio::test]
-    async fn delta_page_lsn_filter_trims_and_skips() {
+    async fn delta_page_lsn_filter_trims() {
         use crate::pg::backup::delta::PagedFileDeltaMap;
         use crate::pg::backup::increment::read_increment_header;
         use crate::pg::walparser::BlockLocation;
@@ -1647,7 +1612,7 @@ mod tests {
             "base/16384/16400",
             &paged_file_with_lsns(&[100, 150, 100, 300]),
         );
-        // skipped: only dirty block 1 (lsn 150 < 200) settled below parent
+        // emptied: only dirty block 1 (lsn 150 < 200) settled below parent
         write_file(&root, "base/16384/16401", &paged_file_with_lsns(&[50, 150]));
 
         let mut map = PagedFileDeltaMap::new();
@@ -1697,14 +1662,8 @@ mod tests {
         .await
         .unwrap();
 
-        // 16400 trimmed to an increment; 16401 settled-only ⇒ skipped
-        let m400 = res.files.get("base/16384/16400").expect("16400 meta");
-        assert!(m400.is_incremented && !m400.is_skipped);
-        let m401 = res.files.get("base/16384/16401").expect("16401 meta");
-        assert!(m401.is_skipped && !m401.is_incremented);
-
-        // Decode the 16400 increment from the emitted parts: only block 3 survives
-        let mut inc_blocks = None;
+        // Decode increments from emitted parts, 16401 still carries its size
+        let mut increments = std::collections::BTreeMap::new();
         for file_no in 1..=res.max_file_no {
             let key = tar_part_key(name, file_no, "");
             let mut bytes = Vec::new();
@@ -1717,18 +1676,19 @@ mod tests {
                 .unwrap();
             let mut ar = tar::Archive::new(&bytes[..]);
             for e in ar.entries().unwrap() {
-                let mut e = e.unwrap();
-                if e.path().unwrap().to_string_lossy() == "base/16384/16400" {
-                    let mut body = Vec::new();
-                    e.read_to_end(&mut body).unwrap();
-                    let h = read_increment_header(&body[..]).unwrap();
-                    inc_blocks = Some(h.blocks);
+                let e = e.unwrap();
+                let path = e.path().unwrap().to_string_lossy().into_owned();
+                if res.files.get(&path).is_some_and(|m| m.is_incremented) {
+                    let h = read_increment_header(e).unwrap();
+                    increments.insert(path, (h.blocks, h.file_size));
                 }
-                // 16401 was skipped: it must not appear in any part
-                assert_ne!(e.path().unwrap().to_string_lossy(), "base/16384/16401");
             }
         }
-        assert_eq!(inc_blocks, Some(vec![3]), "settled block 1 must be trimmed");
+        let want = [
+            ("base/16384/16400".into(), (vec![3], 4 * 8192)),
+            ("base/16384/16401".into(), (vec![], 2 * 8192)),
+        ];
+        assert_eq!(increments, want.into(), "settled block 1 must be trimmed");
     }
 
     use crate::pg::backup::test_fixtures::{Op, fault_store, fs_store, put_sentinel, trace_all};

@@ -40,9 +40,9 @@ pub use state::{extract_locations_from_wal_file, write_location_tuples, write_lo
 pub use types::{
     BKP_BLOCK_HAS_IMAGE, BKP_IMAGE_COMPRESS_LZ4, BKP_IMAGE_COMPRESS_MASK, BKP_IMAGE_COMPRESS_PGLZ,
     BKP_IMAGE_COMPRESS_ZSTD, BKP_IMAGE_HAS_HOLE, BLOCK_SIZE, BlockLocation, FpiCompressionMethod,
-    Oid, RelFileNode, RmId, TimeLineId, WAL_PAGE_SIZE, X_LOG_RECORD_ALIGNMENT,
-    X_LOG_RECORD_HEADER_SIZE, X_LOG_SWITCH, XLP_FIRST_IS_CONT_RECORD, XLP_LONG_HEADER,
-    XLP_PAGE_MAGIC_PG15, XLR_BLOCK_ID_DATA_LONG, XLR_BLOCK_ID_DATA_SHORT, XLR_INFO_MASK, XLogPage,
-    XLogPageHeader, XLogRecord, XLogRecordBlock, XLogRecordBlockHeader, XLogRecordBlockImageHeader,
-    XLogRecordHeader, XLogRecordPtr,
+    INVALID_BLOCK_NUMBER, Oid, RelFileNode, RmId, TimeLineId, WAL_PAGE_SIZE,
+    X_LOG_RECORD_ALIGNMENT, X_LOG_RECORD_HEADER_SIZE, X_LOG_SWITCH, XLP_FIRST_IS_CONT_RECORD,
+    XLP_LONG_HEADER, XLP_PAGE_MAGIC_PG15, XLR_BLOCK_ID_DATA_LONG, XLR_BLOCK_ID_DATA_SHORT,
+    XLR_INFO_MASK, XLogPage, XLogPageHeader, XLogRecord, XLogRecordBlock, XLogRecordBlockHeader,
+    XLogRecordBlockImageHeader, XLogRecordHeader, XLogRecordPtr,
 };

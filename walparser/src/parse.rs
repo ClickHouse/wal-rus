@@ -13,11 +13,12 @@ use alloc::vec::Vec;
 use thiserror::Error;
 
 use super::types::{
-    BKP_IMAGE_HAS_HOLE, BLOCK_SIZE, BlockLocation, RM_NEXT_FREE_ID, RelFileNode, RmId,
-    WAL_PAGE_SIZE, X_LOG_RECORD_ALIGNMENT, X_LOG_RECORD_HEADER_SIZE, X_LOG_SWITCH,
-    XLP_PAGE_MAGIC_PG15, XLR_BLOCK_ID_DATA_LONG, XLR_BLOCK_ID_DATA_SHORT, XLR_BLOCK_ID_ORIGIN,
-    XLR_BLOCK_ID_TOPLEVEL_XID, XLR_INFO_MASK, XLR_MAX_BLOCK_ID, XLogPageHeader, XLogRecord,
-    XLogRecordBlock, XLogRecordBlockHeader, XLogRecordBlockImageHeader, XLogRecordHeader,
+    BKP_IMAGE_HAS_HOLE, BLOCK_SIZE, BlockLocation, INVALID_BLOCK_NUMBER, RM_NEXT_FREE_ID,
+    RelFileNode, RmId, WAL_PAGE_SIZE, X_LOG_RECORD_ALIGNMENT, X_LOG_RECORD_HEADER_SIZE,
+    X_LOG_SWITCH, XLP_PAGE_MAGIC_PG15, XLR_BLOCK_ID_DATA_LONG, XLR_BLOCK_ID_DATA_SHORT,
+    XLR_BLOCK_ID_ORIGIN, XLR_BLOCK_ID_TOPLEVEL_XID, XLR_INFO_MASK, XLR_MAX_BLOCK_ID,
+    XLogPageHeader, XLogRecord, XLogRecordBlock, XLogRecordBlockHeader, XLogRecordBlockImageHeader,
+    XLogRecordHeader,
 };
 
 /// All-zero pages mark an unwritten WAL segment tail
@@ -421,20 +422,22 @@ pub fn for_each_block_location_in_record<F: FnMut(BlockLocation)>(
     {
         return Ok(());
     }
-    let body_len = header.total_record_length as usize - X_LOG_RECORD_HEADER_SIZE;
+    let total_len = header.total_record_length as usize;
+    let body_len = total_len - X_LOG_RECORD_HEADER_SIZE;
     let mut c = HdrCursor::new(buf, body_len);
     let mut last_rel: Option<RelFileNode> = None;
     let mut max_block_id: i32 = -1;
+    let mut main_len = 0;
     while c.remaining > 0 {
         let block_id = c.read_u8("blockId")?;
         match block_id {
             XLR_BLOCK_ID_DATA_SHORT => {
-                let len = c.read_u8("mainDataLen8")?;
-                c.shrink(len as usize)?;
+                main_len = c.read_u8("mainDataLen8")? as usize;
+                c.shrink(main_len)?;
             }
             XLR_BLOCK_ID_DATA_LONG => {
-                let len = c.read_u32("mainDataLen32")?;
-                c.shrink(len as usize)?;
+                main_len = c.read_u32("mainDataLen32")? as usize;
+                c.shrink(main_len)?;
             }
             XLR_BLOCK_ID_ORIGIN => {
                 let _ = c.read_u16("origin")?;
@@ -448,7 +451,46 @@ pub fn for_each_block_location_in_record<F: FnMut(BlockLocation)>(
             }
         }
     }
+    // main data trails every block payload
+    let main_data = record_data
+        .get(total_len - main_len..total_len)
+        .unwrap_or_default();
+    if let Some(loc) = rewritten_files(&header, main_data) {
+        f(loc);
+    }
     Ok(())
+}
+
+const XLOG_DBASE_CREATE_FILE_COPY: u8 = 0x00;
+const XLOG_SMGR_TRUNCATE: u8 = 0x20;
+const SMGR_TRUNCATE_HEAP: u32 = 0x0001;
+
+/// Files rewritten without block refs, reported at `INVALID_BLOCK_NUMBER`:
+/// - CREATE DATABASE STRATEGY file_copy & ALTER DATABASE SET TABLESPACE, with
+///   relfilenumber 0 for whole database
+/// - TRUNCATE of relation created in same transaction, which empties it in
+///   place. VACUUM truncating to nonzero length only drops pages already empty
+fn rewritten_files(header: &XLogRecordHeader, main_data: &[u8]) -> Option<BlockLocation> {
+    let word = |i: usize| {
+        let bytes = main_data.as_chunks::<4>().0.get(i)?;
+        Some(u32::from_le_bytes(*bytes))
+    };
+    let info = header.info & !XLR_INFO_MASK;
+    let rm = header.resource_manager_id;
+    let (spc, db, rel) = if rm == RmId::Dbase as u8 && info == XLOG_DBASE_CREATE_FILE_COPY {
+        // xl_dbase_create_file_copy_rec: db_id, tablespace_id
+        (word(1)?, word(0)?, 0)
+    } else if rm == RmId::Smgr as u8
+        && info == XLOG_SMGR_TRUNCATE
+        && word(0)? == 0
+        && word(4)? & SMGR_TRUNCATE_HEAP != 0
+    {
+        // xl_smgr_truncate: blkno, rlocator, flags
+        (word(1)?, word(2)?, word(3)?)
+    } else {
+        return None;
+    };
+    Some(BlockLocation::new(spc, db, rel, INVALID_BLOCK_NUMBER))
 }
 
 // ─── page helpers ───────────────────────────────────────────────────────────
@@ -567,6 +609,7 @@ pub fn extract_block_locations(records: &[XLogRecord<'_>]) -> Vec<BlockLocation>
         for b in &r.blocks {
             out.push(b.header.location);
         }
+        out.extend(rewritten_files(&r.header, &r.main_data));
     }
     out
 }
@@ -575,6 +618,47 @@ pub fn extract_block_locations(records: &[XLogRecord<'_>]) -> Vec<BlockLocation>
 mod tests {
     use super::*;
     use crate::types::{RmId, X_LOG_SWITCH};
+
+    fn main_data_record(rm: RmId, info: u8, words: &[u32]) -> Vec<u8> {
+        let main: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut r = encode_record_header(&XLogRecordHeader {
+            total_record_length: (X_LOG_RECORD_HEADER_SIZE + 2 + main.len()) as u32,
+            info,
+            resource_manager_id: rm as u8,
+            ..Default::default()
+        });
+        r.extend_from_slice(&[XLR_BLOCK_ID_DATA_SHORT, main.len() as u8]);
+        r.extend_from_slice(&main);
+        r
+    }
+
+    #[test]
+    fn rewritten_files_reported_at_invalid_block() {
+        let database = Some(BlockLocation::new(16400, 16500, 0, INVALID_BLOCK_NUMBER));
+        let rel = Some(BlockLocation::new(1663, 5, 16385, INVALID_BLOCK_NUMBER));
+        // db_id, tablespace_id, then copy source
+        let copy = [16500, 16400, 1, 1663];
+        let (dbase, smgr) = (RmId::Dbase, RmId::Smgr);
+        for (rm, info, words, want) in [
+            (dbase, XLOG_DBASE_CREATE_FILE_COPY, &copy[..], database),
+            // main data too short
+            (dbase, XLOG_DBASE_CREATE_FILE_COPY, &copy[..1], None),
+            // drop
+            (dbase, 0x20, &copy, None),
+            (smgr, XLOG_SMGR_TRUNCATE, &[0, 1663, 5, 16385, 7], rel),
+            // partial truncation, only other forks, create
+            (smgr, XLOG_SMGR_TRUNCATE, &[3, 1663, 5, 16385, 7], None),
+            (smgr, XLOG_SMGR_TRUNCATE, &[0, 1663, 5, 16385, 6], None),
+            (smgr, 0x10, &[1663, 5, 16385, 0], None),
+        ] {
+            let rec = main_data_record(rm, info, words);
+            let mut got = Vec::new();
+            for_each_block_location_in_record(&rec, |l| got.push(l)).unwrap();
+            assert_eq!(got, Vec::from_iter(want), "{rm:?} {info:#x} {words:?}");
+            let parsed = parse_record_from_bytes(&rec).unwrap();
+            assert_eq!(extract_block_locations(&[parsed]), got);
+        }
+    }
 
     pub(crate) fn encode_record_header(h: &XLogRecordHeader) -> Vec<u8> {
         let mut v = Vec::with_capacity(X_LOG_RECORD_HEADER_SIZE);
