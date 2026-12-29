@@ -270,6 +270,32 @@ pub struct PrevBackupInfo {
     pub parent_files: Arc<HashSet<String>>,
 }
 
+impl PrevBackupInfo {
+    /// Usable base only when taken earlier on this cluster's current timeline.
+    /// PITR, failover or another cluster sharing prefix fork history, so WAL
+    /// since parent no longer describes this cluster's changes
+    pub fn is_base_for(&self, system_identifier: u64, timeline: u32, start_lsn: u64) -> bool {
+        let why = if self
+            .system_identifier
+            .is_some_and(|id| id != system_identifier)
+        {
+            "is from another cluster"
+        } else if self.timeline != timeline {
+            "is on another timeline"
+        } else if start_lsn <= self.start_lsn {
+            "does not precede this backup"
+        } else {
+            return true;
+        };
+        tracing::warn!(
+            target: "backup_push",
+            "delta parent {} {why}; producing a full backup",
+            self.name,
+        );
+        false
+    }
+}
+
 /// Configure delta vs full at the start of backup-push. Mirrors wal-g's
 /// `RegularDeltaBackupConfigurator.Configure`. Returns `Ok(None)` to mean
 /// "do a full backup" (delta disabled, no prior backup, parent chain too
