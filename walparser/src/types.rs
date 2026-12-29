@@ -93,6 +93,9 @@ pub enum RmId {
 
 pub const RM_NEXT_FREE_ID: u8 = 22;
 
+/// Postgres `InvalidBlockNumber`
+pub const INVALID_BLOCK_NUMBER: u32 = 0xFFFF_FFFF;
+
 /// Postgres RelFileNode — uniquely identifies an on-disk relation
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Ord, PartialOrd)]
 pub struct RelFileNode {

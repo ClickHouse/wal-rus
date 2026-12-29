@@ -523,6 +523,7 @@ async fn delta_chain_against_live_pg() {
         "INSERT INTO {tbl} SELECT g, repeat('a', 200) FROM generate_series(1, 2000) g"
     ));
     psql(&format!("SELECT count(*) FROM {tbl}")); // settle hint bits
+    let mut rewrites = Rewrites::setup("walk").await;
     psql("CHECKPOINT");
 
     // (1) parent full backup
@@ -543,6 +544,7 @@ async fn delta_chain_against_live_pg() {
         .backup_start_lsn;
 
     // mutate so the delta carries changed + newly-extended blocks
+    rewrites.mutate(dir.path());
     psql(&format!(
         "UPDATE {tbl} SET v = repeat('b', 200) WHERE id % 2 = 0"
     ));
@@ -655,6 +657,7 @@ async fn delta_chain_against_live_pg() {
         delta_rel, parent_rel,
         "delta-chain restore of {tbl} matches the parent — no changes applied"
     );
+    rewrites.assert_same(&dir_delta, &dir_baseline);
 
     psql(&format!("DROP TABLE IF EXISTS {tbl}"));
 }
@@ -775,10 +778,13 @@ fn walkdir(root: &std::path::Path) -> Vec<String> {
 
 /// `psql -Atqc` runner bound to the cluster's PG* env. Returns trimmed stdout.
 fn psql_runner() -> impl Fn(&str) -> String {
+    psql_in(std::env::var("PGDATABASE").unwrap_or_else(|_| "postgres".into()))
+}
+
+fn psql_in(pgdb: String) -> impl Fn(&str) -> String {
     let pghost = std::env::var("PGHOST").unwrap_or_else(|_| "127.0.0.1".into());
     let pgport = std::env::var("PGPORT").unwrap_or_else(|_| "5432".into());
     let pguser = std::env::var("PGUSER").unwrap_or_else(|_| "postgres".into());
-    let pgdb = std::env::var("PGDATABASE").unwrap_or_else(|_| "postgres".into());
     move |sql: &str| -> String {
         let out = std::process::Command::new("psql")
             .args([
@@ -957,6 +963,7 @@ async fn delta_from_summaries_against_live_pg() {
         "INSERT INTO {tbl} SELECT g, repeat('a', 200) FROM generate_series(1, 2000) g"
     ));
     psql(&format!("SELECT count(*) FROM {tbl}"));
+    let mut rewrites = Rewrites::setup("summaries").await;
     psql("CHECKPOINT");
     backup::push::handle(
         &s,
@@ -997,6 +1004,7 @@ async fn delta_from_summaries_against_live_pg() {
     );
 
     // ── mutate, then ensure the mutations are summarized ──
+    rewrites.mutate(dir.path());
     psql(&format!(
         "UPDATE {tbl} SET v = repeat('b', 200) WHERE id % 2 = 0"
     ));
@@ -1125,6 +1133,7 @@ async fn delta_from_summaries_against_live_pg() {
         read_rel(&dir_parent),
         "delta restore matches the parent — the increment was not applied"
     );
+    rewrites.assert_same(&dir_delta, &dir_baseline);
 
     psql(&format!("DROP TABLE IF EXISTS {tbl}"));
 }
@@ -1215,4 +1224,127 @@ async fn tablespace_backup_restore_against_live_pg() {
 
     psql(&format!("DROP TABLE IF EXISTS {tbl}"));
     psql(&format!("DROP TABLESPACE IF EXISTS {ts_name}"));
+}
+
+/// Open transaction of one instance would keep VACUUM of another from truncating
+static REWRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Files changed in ways WAL block references miss:
+/// - shrink: VACUUM truncates tail touched only by deletes
+/// - regrow: COPY after truncation leaves never-logged zero pages at tail
+/// - xact: TRUNCATE in creating transaction empties table in place, parent
+///   backup holds tuples from before
+/// - moved database: SET TABLESPACE copies files, changes made while away are
+///   logged under other tablespace
+struct Rewrites {
+    tag: &'static str,
+    session: std::process::Child,
+    files: Vec<String>,
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Rewrites {
+    async fn setup(tag: &'static str) -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        let _guard = REWRITES.lock().await;
+        let psql = psql_runner();
+        let db = format!("walrus_moved_{tag}");
+        psql(&format!("DROP DATABASE IF EXISTS {db}"));
+        psql(&format!("CREATE DATABASE {db}"));
+        let in_db = psql_in(db);
+        let create = |t: &str| {
+            format!(
+                "CREATE TABLE {t} (id int, v text) WITH (autovacuum_enabled=false);
+                 INSERT INTO {t} SELECT g, repeat('a', 200) FROM generate_series(1, 8000) g;
+                 SELECT pg_relation_filepath('{t}');"
+            )
+        };
+        let [shrink, regrow, xact] =
+            ["shrink", "regrow", "xact"].map(|t| format!("walrus_{t}_{tag}"));
+        psql(&format!("DROP TABLE IF EXISTS {shrink}, {regrow}, {xact}"));
+        let mut files = vec![
+            in_db(&create("t")),
+            psql(&create(&shrink)),
+            psql(&create(&regrow)),
+        ];
+        // Settle so later VACUUM touches only tail: first pass freezes, second
+        // finishes bookkeeping first left behind
+        for _ in 0..2 {
+            psql(&format!("VACUUM (FREEZE) {shrink}"));
+        }
+
+        let mut session = std::process::Command::new("psql")
+            .args(["-Atq", "-v", "ON_ERROR_STOP=1"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(session.stdin.as_mut().unwrap(), "BEGIN; {}", create(&xact)).unwrap();
+        let mut file = String::new();
+        BufReader::new(session.stdout.as_mut().unwrap())
+            .read_line(&mut file)
+            .unwrap();
+        files.push(file.trim().into());
+        Self {
+            tag,
+            session,
+            files,
+            _guard,
+        }
+    }
+
+    fn mutate(&mut self, dir: &std::path::Path) {
+        use std::io::Write;
+        let tag = self.tag;
+        let psql = psql_runner();
+        writeln!(
+            self.session.stdin.as_mut().unwrap(),
+            "TRUNCATE walrus_xact_{tag};
+             COPY walrus_xact_{tag} (id) FROM PROGRAM 'seq 1 30000'; COMMIT;"
+        )
+        .unwrap();
+        assert!(self.session.wait().unwrap().success());
+
+        // whole pages only, so no surviving page changes
+        for (tbl, keep_pages) in [("shrink", 30), ("regrow", 0)] {
+            let tbl = format!("walrus_{tbl}_{tag}");
+            psql(&format!(
+                "DELETE FROM {tbl} WHERE (ctid::text::point)[0] >= {keep_pages}"
+            ));
+            // snapshots held by concurrent tests keep dead rows
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let want = (keep_pages * 8192).to_string();
+            while psql(&format!("SELECT pg_relation_size('{tbl}')")) != want {
+                assert!(std::time::Instant::now() < deadline, "{tbl} not truncated");
+                psql(&format!("VACUUM {tbl}"));
+            }
+        }
+        psql(&format!(
+            "COPY walrus_regrow_{tag} (id) FROM PROGRAM 'seq 1 30000'"
+        ));
+
+        let (db, ts) = (format!("walrus_moved_{tag}"), format!("walrus_ts_{tag}"));
+        let ts_dir = dir.join("ts");
+        std::fs::create_dir(&ts_dir).unwrap();
+        psql(&format!("DROP TABLESPACE IF EXISTS {ts}"));
+        psql(&format!(
+            "CREATE TABLESPACE {ts} LOCATION '{}'",
+            ts_dir.display()
+        ));
+        psql(&format!("ALTER DATABASE {db} SET TABLESPACE {ts}"));
+        psql_in(db.clone())("UPDATE t SET v = repeat('b', 200)");
+        psql(&format!("ALTER DATABASE {db} SET TABLESPACE pg_default"));
+        psql(&format!("DROP TABLESPACE {ts}"));
+    }
+
+    fn assert_same(&self, delta: &std::path::Path, baseline: &std::path::Path) {
+        let differ: Vec<_> = ["moved", "shrink", "regrow", "xact"]
+            .iter()
+            .zip(&self.files)
+            .filter(|(_, f)| {
+                std::fs::read(delta.join(f)).unwrap() != std::fs::read(baseline.join(f)).unwrap()
+            })
+            .collect();
+        assert!(differ.is_empty(), "delta differs from full: {differ:?}");
+    }
 }

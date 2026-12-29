@@ -42,7 +42,7 @@ use crate::pg::backup::wal_delta::{
 use crate::pg::backup::{BackupSentinelDtoV2, format_pg_lsn, increment, name_from_sentinel_key};
 use crate::pg::wal::segment::{SegmentName, wal_segment_size};
 use crate::pg::walparser::{
-    BlockLocation, ParsePageError, RelFileNode, SegmentBoundary, WalParser,
+    BlockLocation, INVALID_BLOCK_NUMBER, ParsePageError, RelFileNode, SegmentBoundary, WalParser,
     extract_block_locations, extract_locations_from_wal_file, parse_record_from_bytes,
     walk_segment_locations,
 };
@@ -81,6 +81,9 @@ pub enum DeltaError {
 #[derive(Debug, Default, Clone)]
 pub struct PagedFileDeltaMap {
     by_rel: BTreeMap<RelFileNode, RoaringBitmap>,
+    /// Lowest truncation per rel, 0 when created: every block from there up
+    /// counts as changed. As in WAL summaries, relfilenumber 0 covers whole database
+    limits: BTreeMap<RelFileNode, u32>,
 }
 
 impl PagedFileDeltaMap {
@@ -89,15 +92,25 @@ impl PagedFileDeltaMap {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_rel.is_empty()
+        self.by_rel.is_empty() && self.limits.is_empty()
     }
 
     pub fn len(&self) -> usize {
         self.by_rel.values().map(|s| s.len() as usize).sum()
     }
 
+    /// `INVALID_BLOCK_NUMBER` marks rewritten files, see walparser `rewritten_files`
     pub fn add_location(&mut self, loc: BlockLocation) {
-        self.by_rel.entry(loc.rel).or_default().insert(loc.block_no);
+        if loc.block_no == INVALID_BLOCK_NUMBER {
+            self.add_limit(loc.rel, 0);
+        } else {
+            self.by_rel.entry(loc.rel).or_default().insert(loc.block_no);
+        }
+    }
+
+    pub fn add_limit(&mut self, rel: RelFileNode, limit: u32) {
+        let l = self.limits.entry(rel).or_insert(limit);
+        *l = limit.min(*l);
     }
 
     pub fn add_locations(&mut self, locs: impl IntoIterator<Item = BlockLocation>) {
@@ -106,11 +119,9 @@ impl PagedFileDeltaMap {
         }
     }
 
-    /// Union `blocks` into rel's set, empty sets add no entry
+    /// Union `blocks` into rel's set
     pub fn add_blocks(&mut self, rel: RelFileNode, blocks: RoaringBitmap) {
-        if !blocks.is_empty() {
-            *self.by_rel.entry(rel).or_default() |= blocks;
-        }
+        *self.by_rel.entry(rel).or_default() |= blocks;
     }
 
     /// Per-rel set union of another map. Disjoint LSN sub-ranges of one delta
@@ -118,6 +129,9 @@ impl PagedFileDeltaMap {
     pub fn merge(&mut self, other: PagedFileDeltaMap) {
         for (rel, blocks) in other.by_rel {
             *self.by_rel.entry(rel).or_default() |= blocks;
+        }
+        for (rel, limit) in other.limits {
+            self.add_limit(rel, limit);
         }
     }
 
@@ -127,14 +141,18 @@ impl PagedFileDeltaMap {
     /// for the segment id derived from the trailing `.<n>` of `path`
     pub fn blocks_for(&self, path: &str) -> Result<Option<Vec<u32>>, DeltaError> {
         let rel = get_rel_file_node_from(path)?;
-        let Some(blocks) = self.by_rel.get(&rel) else {
+        let db = RelFileNode { rel_node: 0, ..rel };
+        let limit = [rel, db].iter().filter_map(|r| self.limits.get(r)).min();
+        let blocks = self.by_rel.get(&rel);
+        if blocks.is_none() && limit.is_none() {
             return Ok(None);
-        };
+        }
         let seg_id = get_rel_file_id_from(path)?;
         let lo = seg_id as u32 * BLOCKS_IN_REL_FILE;
         let hi = lo.saturating_add(BLOCKS_IN_REL_FILE);
-        let shifted: Vec<u32> = blocks.range(lo..hi).map(|b| b - lo).collect();
-        Ok(Some(shifted))
+        let from = limit.map_or(hi, |l| *l.clamp(&lo, &hi));
+        let below = blocks.into_iter().flat_map(|b| b.range(lo..from));
+        Ok(Some(below.chain(from..hi).map(|b| b - lo).collect()))
     }
 
     /// Drain the map into an LSN-ordered tuple list (deterministic so two
@@ -1204,6 +1222,46 @@ mod tests {
 
         let seg3 = m.blocks_for("base/16384/16385.3").unwrap().unwrap();
         assert!(seg3.is_empty()); // file has segment but no dirty blocks
+    }
+
+    #[test]
+    fn delta_map_limit_marks_blocks_above() {
+        let rel = RelFileNode {
+            spc_node: DEFAULT_SPC_NODE,
+            db_node: 16384,
+            rel_node: 16385,
+        };
+        let path = "base/16384/16385";
+        let mut m = PagedFileDeltaMap::new();
+        m.add_location(BlockLocation { rel, block_no: 1 });
+        m.add_location(BlockLocation { rel, block_no: 5 });
+        for limit in [6, 4, 7] {
+            m.add_limit(rel, limit);
+        }
+        let blocks = m.blocks_for(path).unwrap().unwrap();
+        assert!(
+            blocks
+                .iter()
+                .copied()
+                .eq([1].into_iter().chain(4..BLOCKS_IN_REL_FILE))
+        );
+        let whole = Some(Vec::from_iter(0..BLOCKS_IN_REL_FILE));
+        assert_eq!(m.blocks_for("base/16384/16385.1").unwrap(), whole);
+        assert_eq!(m.blocks_for("base/16384/16386").unwrap(), None);
+
+        let mut db = PagedFileDeltaMap::new();
+        db.add_location(BlockLocation::new(
+            DEFAULT_SPC_NODE,
+            16384,
+            0,
+            INVALID_BLOCK_NUMBER,
+        ));
+        assert!(!db.is_empty());
+        m.merge(db);
+        for path in [path, "base/16384/16386"] {
+            assert_eq!(m.blocks_for(path).unwrap(), whole);
+        }
+        assert_eq!(m.blocks_for("base/16387/16385").unwrap(), None);
     }
 
     #[test]

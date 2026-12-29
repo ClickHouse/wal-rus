@@ -20,7 +20,6 @@
 //! start LSN high, start LSN low, end LSN high, end LSN low (per
 //! `src/backend/postmaster/walsummarizer.c:1205`). 40 hex chars total
 
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -32,7 +31,7 @@ use crate::pg::parse_hex;
 
 use crate::pg::backup::delta::PagedFileDeltaMap;
 use crate::pg::backup::format_pg_lsn;
-use crate::pg::walparser::RelFileNode;
+use crate::pg::walparser::{INVALID_BLOCK_NUMBER, RelFileNode};
 
 pub const SUMMARIES_DIR: &str = "pg_wal/summaries";
 
@@ -42,7 +41,6 @@ const BLOCKS_PER_CHUNK: u32 = 1 << 16;
 const BLOCKS_PER_ENTRY: u32 = 16;
 const MAX_ENTRIES_PER_CHUNK: u32 = BLOCKS_PER_CHUNK / BLOCKS_PER_ENTRY; // 4096
 const SERIALIZED_ENTRY_SIZE: usize = 24;
-const INVALID_BLOCK_NUMBER: u32 = 0xFFFF_FFFF;
 const MAIN_FORK_NUM: i32 = 0;
 
 #[derive(Debug, Error)]
@@ -91,42 +89,16 @@ pub fn read_for_range(
     let files = list_summary_files(&dir)?;
     let (selected, covered_start, covered_end) =
         select_for_range(&files, timeline, first_used_lsn, first_not_used_lsn)?;
-    let mut state: BTreeMap<RelForkKey, RelForkState> = BTreeMap::new();
+    let mut delta = PagedFileDeltaMap::new();
     for f in &selected {
         tracing::info!(
             target: "backup_push",
             "reading WAL summary {}",
             f.path.display()
         );
-        parse_summary_file(&f.path, &mut state)?;
-    }
-    let mut delta = PagedFileDeltaMap::new();
-    for (key, st) in state {
-        if key.fork_num == MAIN_FORK_NUM {
-            delta.add_blocks(key.rel, st.blocks);
-        }
+        parse_summary_file(&f.path, &mut delta)?;
     }
     Ok((delta, covered_start, covered_end))
-}
-
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
-struct RelForkKey {
-    rel: RelFileNode,
-    fork_num: i32,
-}
-
-#[derive(Debug, Default)]
-struct RelForkState {
-    /// Set of changed block numbers in this rel/fork. Ranges past the
-    /// observed limit_block get pruned via `prune_above`
-    blocks: RoaringBitmap,
-}
-
-impl RelForkState {
-    /// wal-g semantics: remove everything `>= limit` (the PR's `RemoveRange`)
-    fn prune_above(&mut self, limit: u32) {
-        self.blocks.remove_range(limit..);
-    }
 }
 
 pub fn list_summary_files(dir: &Path) -> Result<Vec<SummaryFile>, SummaryError> {
@@ -214,15 +186,10 @@ pub fn select_for_range(
     Ok((kept, covered_start, covered_end))
 }
 
-/// Stream one summary file, fold its entries into `state`. Reads through a
+/// Stream one summary file, fold its main fork entries into `delta`. Reads through a
 /// `Crc32cHasher` so the trailing 4-byte CRC can be verified against
-/// everything-up-to-the-CRC. Order matters: process summaries
-/// chronologically so `limit_block` truncations apply to already-accumulated
-/// blocks
-fn parse_summary_file(
-    path: &Path,
-    state: &mut BTreeMap<RelForkKey, RelForkState>,
-) -> Result<(), SummaryError> {
+/// everything-up-to-the-CRC
+fn parse_summary_file(path: &Path, delta: &mut PagedFileDeltaMap) -> Result<(), SummaryError> {
     let mut f = BufReader::new(File::open(path)?);
     let mut hasher = Crc32cHasher::new();
     let mut buf = Vec::new();
@@ -271,7 +238,7 @@ fn parse_summary_file(
             rel_number,
             fork_num,
             limit_block,
-            state,
+            delta,
         )?;
     }
 }
@@ -287,24 +254,21 @@ fn parse_chunks(
     rel_number: u32,
     fork_num: i32,
     limit_block: u32,
-    state: &mut BTreeMap<RelForkKey, RelForkState>,
+    delta: &mut PagedFileDeltaMap,
 ) -> Result<(), SummaryError> {
-    let key = RelForkKey {
-        rel: RelFileNode {
-            spc_node: spc_oid,
-            db_node: db_oid,
-            rel_node: rel_number,
-        },
-        fork_num,
+    let rel = RelFileNode {
+        spc_node: spc_oid,
+        db_node: db_oid,
+        rel_node: rel_number,
     };
-    let st = state.entry(key).or_default();
-    // Truncation: drop accumulated blocks >= limit_block (only when set)
-    if limit_block != INVALID_BLOCK_NUMBER {
-        st.prune_above(limit_block);
+    let main_fork = fork_num == MAIN_FORK_NUM;
+    if main_fork && limit_block != INVALID_BLOCK_NUMBER {
+        delta.add_limit(rel, limit_block);
     }
     if nchunks == 0 {
         return Ok(());
     }
+    let mut blocks = RoaringBitmap::new();
     let mut usage_buf = vec![0u8; nchunks as usize * 2];
     read_full(f, &mut usage_buf, hasher)?;
     for (chunk_no, used) in usage_buf.as_chunks::<2>().0.iter().enumerate() {
@@ -317,13 +281,16 @@ fn parse_chunks(
         read_full(f, buf, hasher)?;
         if used == MAX_ENTRIES_PER_CHUNK as u16 {
             // 8 KiB of LE u16 words, bit j of byte i → block base + i*8 + j
-            st.blocks |= RoaringBitmap::from_lsb0_bytes(base, buf);
+            blocks |= RoaringBitmap::from_lsb0_bytes(base, buf);
         } else {
             // array of `used` u16 offsets within the chunk
             for off in buf.as_chunks::<2>().0 {
-                st.blocks.insert(base + u16::from_le_bytes(*off) as u32);
+                blocks.insert(base + u16::from_le_bytes(*off) as u32);
             }
         }
+    }
+    if main_fork {
+        delta.add_blocks(rel, blocks);
     }
     Ok(())
 }
@@ -580,19 +547,10 @@ mod tests {
             )
             .finish();
         let f = write_tmp_summary(&data);
-        let mut state = BTreeMap::new();
-        parse_summary_file(f.path(), &mut state).unwrap();
-        let key = RelForkKey {
-            rel: RelFileNode {
-                spc_node: 1663,
-                db_node: 16385,
-                rel_node: 100,
-            },
-            fork_num: MAIN_FORK_NUM,
-        };
-        let st = state.get(&key).unwrap();
-        let got: Vec<u32> = st.blocks.iter().collect();
-        assert_eq!(got, vec![10, 20, 30]);
+        let mut delta = PagedFileDeltaMap::new();
+        parse_summary_file(f.path(), &mut delta).unwrap();
+        let got = delta.blocks_for("base/16385/100").unwrap();
+        assert_eq!(got, Some(vec![10, 20, 30]));
     }
 
     #[test]
@@ -612,26 +570,17 @@ mod tests {
             )
             .finish();
         let f = write_tmp_summary(&data);
-        let mut state = BTreeMap::new();
-        parse_summary_file(f.path(), &mut state).unwrap();
-        let key = RelForkKey {
-            rel: RelFileNode {
-                spc_node: 1663,
-                db_node: 16385,
-                rel_node: 42,
-            },
-            fork_num: MAIN_FORK_NUM,
-        };
-        let st = state.get(&key).unwrap();
-        let got: Vec<u32> = st.blocks.iter().collect();
-        assert_eq!(got, vec![0, 1, 15, 16, 17]);
+        let mut delta = PagedFileDeltaMap::new();
+        parse_summary_file(f.path(), &mut delta).unwrap();
+        let got = delta.blocks_for("base/16385/42").unwrap();
+        assert_eq!(got, Some(vec![0, 1, 15, 16, 17]));
     }
 
     #[test]
-    fn limit_block_prunes_earlier_blocks() {
+    fn limit_block_replaces_earlier_blocks() {
         // First summary records blocks {5, 10, 20}. Second announces
-        // truncation to 15. Combined: {5, 10}
-        let mut state = BTreeMap::new();
+        // truncation to 15, keeping {5, 10} & all from 15
+        let mut delta = PagedFileDeltaMap::new();
 
         let data1 = SummaryBuilder::new()
             .entry_array(
@@ -644,32 +593,23 @@ mod tests {
             )
             .finish();
         let f1 = write_tmp_summary(&data1);
-        parse_summary_file(f1.path(), &mut state).unwrap();
+        parse_summary_file(f1.path(), &mut delta).unwrap();
 
         let data2 = SummaryBuilder::new()
             .entry_no_chunks(1663, 16385, 7, MAIN_FORK_NUM, 15)
             .finish();
         let f2 = write_tmp_summary(&data2);
-        parse_summary_file(f2.path(), &mut state).unwrap();
+        parse_summary_file(f2.path(), &mut delta).unwrap();
 
-        let key = RelForkKey {
-            rel: RelFileNode {
-                spc_node: 1663,
-                db_node: 16385,
-                rel_node: 7,
-            },
-            fork_num: MAIN_FORK_NUM,
-        };
-        let st = state.get(&key).unwrap();
-        let got: Vec<u32> = st.blocks.iter().collect();
-        assert_eq!(got, vec![5, 10]);
+        let got = delta.blocks_for("base/16385/7").unwrap().unwrap();
+        assert!(got.starts_with(&[5, 10, 15, 16, 17]));
     }
 
     #[test]
     fn bad_magic_rejected() {
         let f = write_tmp_summary(&[0xde, 0xad, 0xbe, 0xef]);
-        let mut state = BTreeMap::new();
-        let err = parse_summary_file(f.path(), &mut state).unwrap_err();
+        let mut delta = PagedFileDeltaMap::new();
+        let err = parse_summary_file(f.path(), &mut delta).unwrap_err();
         assert!(matches!(err, SummaryError::BadMagic { .. }), "{err:?}");
     }
 
@@ -682,8 +622,8 @@ mod tests {
         let last = data.len() - 1;
         data[last] ^= 0xFF;
         let f = write_tmp_summary(&data);
-        let mut state = BTreeMap::new();
-        let err = parse_summary_file(f.path(), &mut state).unwrap_err();
+        let mut delta = PagedFileDeltaMap::new();
+        let err = parse_summary_file(f.path(), &mut delta).unwrap_err();
         assert!(matches!(err, SummaryError::BadCrc { .. }), "{err:?}");
     }
 
@@ -737,6 +677,7 @@ mod tests {
             )
             .entry_array(1663, 16385, 100, 2, INVALID_BLOCK_NUMBER, &[7, 8])
             .entry_no_chunks(1663, 16385, 101, MAIN_FORK_NUM, 0)
+            .entry_no_chunks(1663, 16390, 0, MAIN_FORK_NUM, 0)
             .finish();
         // filename must cover [0x100, 0x200) on timeline 1
         let fname = "0000000100000000000001000000000000000200.summary";
@@ -753,7 +694,11 @@ mod tests {
             vec![1u32, 2u32],
             "vm fork must be excluded"
         );
-        assert_eq!(m.blocks_for("base/16385/101").unwrap(), None);
+        // created rel, and database created by copy, changed throughout
+        for path in ["base/16385/101", "base/16390/5"] {
+            let blocks = m.blocks_for(path).unwrap().unwrap();
+            assert!(blocks.starts_with(&[0, 1, 2]));
+        }
     }
 
     #[test]
@@ -767,9 +712,9 @@ mod tests {
             b.buf.extend_from_slice(&w.to_le_bytes());
         }
         let f = write_tmp_summary(&b.finish());
-        let mut state = BTreeMap::new();
-        parse_summary_file(f.path(), &mut state).unwrap();
-        let got: Vec<u32> = state.values().next().unwrap().blocks.iter().collect();
-        assert_eq!(got, [BLOCKS_PER_CHUNK + 5]);
+        let mut delta = PagedFileDeltaMap::new();
+        parse_summary_file(f.path(), &mut delta).unwrap();
+        let got = delta.blocks_for("base/1/100").unwrap();
+        assert_eq!(got, Some(vec![BLOCKS_PER_CHUNK + 5]));
     }
 }
