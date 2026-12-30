@@ -18,13 +18,13 @@ use std::io::{self, Read, Write};
 use thiserror::Error;
 
 use super::parse::{
-    AlignedReader, ExtractError, ParseError, all_zero, for_each_block_location_in_record,
+    AlignedReader, ExtractError, ParseError, all_zero, for_each_block_header_in_record,
     parse_record_from_bytes, read_xlog_page_header, read_xlog_record_header,
     try_read_xlog_record_data,
 };
 use super::types::{
     BlockLocation, RmId, WAL_PAGE_SIZE, X_LOG_SWITCH, XLR_INFO_MASK, XLogPage, XLogPageHeader,
-    XLogRecord,
+    XLogRecord, XLogRecordBlockHeader,
 };
 
 #[derive(Debug, Error)]
@@ -325,13 +325,21 @@ pub fn walk_segment_locations<F: FnMut(BlockLocation)>(
     bytes: &[u8],
     mut f: F,
 ) -> Result<SegmentBoundary, ExtractError> {
+    walk_segment_block_headers(bytes, |h| f(h.location))
+}
+
+/// [`walk_segment_locations`] with the whole block header per reference
+pub fn walk_segment_block_headers<F: FnMut(&XLogRecordBlockHeader)>(
+    bytes: &[u8],
+    mut f: F,
+) -> Result<SegmentBoundary, ExtractError> {
     let mut parser = WalParser::new();
     let mut leading_tail: Option<Vec<u8>> = None;
     let page = WAL_PAGE_SIZE as usize;
     let mut off = 0;
     while off < bytes.len() {
         let end = (off + page).min(bytes.len());
-        if let Some(tail) = process_locations_from_page(&mut parser, &bytes[off..end], &mut f)
+        if let Some(tail) = process_block_headers_from_page(&mut parser, &bytes[off..end], &mut f)
             .map_err(parse_to_extract)?
         {
             if leading_tail.is_some() {
@@ -365,6 +373,15 @@ pub fn walk_segment_locations<F: FnMut(BlockLocation)>(
 /// bytes can't be parsed headless, so a per-segment walk surfaces them to
 /// stitch onto the prior segment's trailing head. `None` on every other page
 pub fn process_locations_from_page<F: FnMut(BlockLocation)>(
+    parser: &mut WalParser,
+    page_data: &[u8],
+    mut f: F,
+) -> Result<Option<Vec<u8>>, ParsePageError> {
+    process_block_headers_from_page(parser, page_data, |h| f(h.location))
+}
+
+/// [`process_locations_from_page`] with the whole block header per reference
+pub fn process_block_headers_from_page<F: FnMut(&XLogRecordBlockHeader)>(
     parser: &mut WalParser,
     page_data: &[u8],
     mut f: F,
@@ -416,7 +433,7 @@ pub fn process_locations_from_page<F: FnMut(BlockLocation)>(
         if rec_header.total_record_length as usize != stitched.len() {
             return Err(ParseError::ContinuationNotFound.into());
         }
-        for_each_block_location_in_record(&stitched, &mut f)?;
+        for_each_block_header_in_record(&stitched, &mut f)?;
         // WAL_SWITCH: rest of page (and segment) is padding
         if rec_header.resource_manager_id == RmId::Xlog as u8
             && (rec_header.info & !XLR_INFO_MASK) == X_LOG_SWITCH
@@ -434,7 +451,7 @@ pub fn process_locations_from_page<F: FnMut(BlockLocation)>(
     Ok((!stitched.is_empty()).then_some(stitched))
 }
 
-fn walk_locations_xlog_page_inner<F: FnMut(BlockLocation)>(
+fn walk_locations_xlog_page_inner<F: FnMut(&XLogRecordBlockHeader)>(
     parser: &mut WalParser,
     ar: &mut AlignedReader<'_>,
     mut f: F,
@@ -447,7 +464,7 @@ fn walk_locations_xlog_page_inner<F: FnMut(BlockLocation)>(
                 }
                 if whole {
                     let rec_header = read_xlog_record_header(&mut data.as_slice())?;
-                    for_each_block_location_in_record(&data, &mut f)?;
+                    for_each_block_header_in_record(&data, &mut f)?;
                     if rec_header.resource_manager_id == RmId::Xlog as u8
                         && (rec_header.info & !XLR_INFO_MASK) == X_LOG_SWITCH
                     {

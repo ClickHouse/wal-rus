@@ -51,6 +51,9 @@ pub struct Settings {
     /// `WALG_PREFETCH_DIR` override for the `pg_wal`-relative prefetch staging
     /// dir. Resolved once here so the leaf path helpers stay env-free
     pub prefetch_dir: Option<PathBuf>,
+    /// `WALG_PREWARM_DIR` (walrus-only): when set, each prefetched segment also
+    /// publishes `<dir>/<seg>.blk`, the block locations its redo will touch
+    pub prewarm_dir: Option<PathBuf>,
     /// `--config` path, forwarded to self-spawned children (wal-prefetch fork)
     /// so they re-resolve the same file rather than relying on inherited env
     pub config_path: Option<PathBuf>,
@@ -112,6 +115,7 @@ impl Default for Settings {
             delta: DeltaSettings::default(),
             crypter: None,
             prefetch_dir: None,
+            prewarm_dir: None,
             config_path: None,
         }
     }
@@ -158,6 +162,10 @@ impl Settings {
             .get_os("WALG_PREFETCH_DIR")
             .filter(|d| !d.is_empty())
             .map(PathBuf::from);
+        let prewarm_dir = vars
+            .get_os("WALG_PREWARM_DIR")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from);
         Ok(Settings {
             storage,
             compression,
@@ -175,6 +183,7 @@ impl Settings {
             delta,
             crypter,
             prefetch_dir,
+            prewarm_dir,
             config_path,
         })
     }
@@ -1188,6 +1197,7 @@ mod tests {
                 ("WALG_DIRECT_IO", None),
                 ("WALG_DIRECT_IO_BLOCK_COUNT", None),
                 ("WALG_PREFETCH_DIR", Some("")),
+                ("WALG_PREWARM_DIR", Some("")),
             ];
             vars.extend_from_slice(extra);
             let _g = EnvGuard::new(&vars);
@@ -1199,14 +1209,17 @@ mod tests {
         assert_eq!(s.compression, compression::Method::None);
         assert_eq!(s.direct_io_block, None);
         assert_eq!(s.prefetch_dir, None);
+        assert_eq!(s.prewarm_dir, None);
         let s = resolve(&[
             ("WALG_DIRECT_IO", Some("true")),
             ("WALG_PREFETCH_DIR", Some("/p")),
+            ("WALG_PREWARM_DIR", Some("/w")),
         ]);
         if cfg!(target_os = "linux") {
             let s = s.unwrap();
             assert_eq!(s.direct_io_block, Some(1024 * 4096));
             assert_eq!(s.prefetch_dir.as_deref(), Some(std::path::Path::new("/p")));
+            assert_eq!(s.prewarm_dir.as_deref(), Some(std::path::Path::new("/w")));
         } else {
             let err = s.unwrap_err();
             assert!(err.to_string().contains("requires Linux"), "{err}");

@@ -409,7 +409,17 @@ pub fn parse_record_from_bytes(data: &[u8]) -> Result<XLogRecord<'_>, ParseError
 /// skipped via the `HdrCursor::shrink` accounting just like the records
 /// path, but never materialised. Used by `extract_locations_from_wal_file`
 /// (delta-map build) where only locations are needed
+#[cfg(test)]
 pub fn for_each_block_location_in_record<F: FnMut(BlockLocation)>(
+    record_data: &[u8],
+    mut f: F,
+) -> Result<(), ParseError> {
+    for_each_block_header_in_record(record_data, |h| f(h.location))
+}
+
+/// [`for_each_block_location_in_record`] with the whole block header (fork,
+/// image and will-init flags), for callers that filter on them
+pub fn for_each_block_header_in_record<F: FnMut(&XLogRecordBlockHeader)>(
     record_data: &[u8],
     mut f: F,
 ) -> Result<(), ParseError> {
@@ -444,7 +454,7 @@ pub fn for_each_block_location_in_record<F: FnMut(BlockLocation)>(
             }
             id => {
                 let h = read_block_header(&mut last_rel, id, &mut max_block_id, &mut c)?;
-                f(h.location);
+                f(&h);
             }
         }
     }

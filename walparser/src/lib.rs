@@ -34,7 +34,9 @@ pub use parse::{
     ExtractError, ParseError, extract_block_locations, parse_record_from_bytes,
     read_xlog_record_header,
 };
-pub use state::{ParsePageError, SegmentBoundary, WalParser, walk_segment_locations};
+pub use state::{
+    ParsePageError, SegmentBoundary, WalParser, walk_segment_block_headers, walk_segment_locations,
+};
 #[cfg(feature = "std")]
 pub use state::{extract_locations_from_wal_file, write_location_tuples, write_locations_to};
 pub use types::{
