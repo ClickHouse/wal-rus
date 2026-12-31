@@ -1,6 +1,6 @@
 [package]
 name = "wal-rus"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 rust-version = "1.90"
 description = "Rust port of wal-g for PostgreSQL, optimized for no-overcommit hosts"
@@ -43,7 +43,7 @@ async-compression = { version = "0.4", default-features = false, features = ["to
 
 # storage backends
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "form", "query", "http2"], optional = true }
-quick-xml = { version = "0.42", optional = true }
+quick-xml = { version = "0.43", optional = true }
 url = { version = "2", optional = true }
 percent-encoding = { version = "2", optional = true }
 
@@ -63,7 +63,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 webpki-roots = { version = "1", optional = true }
 
 # base backups
-tar-framing = { version = "0.0.21", optional = true }
+tar-framing = { version = "0.0.22", optional = true }
 roaring = { version = "0.12", optional = true }
 crc32c = { version = "0.6", optional = true }
 
